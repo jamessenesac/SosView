@@ -11,6 +11,7 @@ from __future__ import print_function
 
 import argparse
 import binascii
+import bisect
 import io
 import datetime
 import functools
@@ -23,7 +24,7 @@ import sys
 import tarfile
 import tempfile
 
-VERSION = "2.63.0"
+VERSION = "2.67.0"
 PROG = "sosview-lite"    # the name the tool is installed under and uses for itself in hints; the bare build is sosview-lite
 LITE = True        # the bare build sets this: Report, Search and Tasks only, neon style, no knowledge base
 
@@ -190,8 +191,60 @@ def find_sos_root(start):
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")       # terminal colour and cursor codes that programs write into their logs
 
 
+_SECRET_WORD = r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
+_SECRET_PRE = re.compile(r"(?i)pass|secret|token|key|://[^\s/@]+:[^\s/@]+@")
+# a value that is evidence, not a secret: empty, already masked by the program or by sos, a variable, or a file path
+_SECRET_KEEP = re.compile(r"^(?:|\[?REDACTED\]?|\*+|<[^>]*>|\$\{?\w+\}?|/\S*|true|false|none|null|nil)$", re.I)
+_SECRET_RX = [
+    # installer arguments as logged: ["--foreman-db-password", "value"]
+    re.compile(r'(?i)("--?[\w-]*%s[\w-]*"\s*,\s*")([^"]*)(")' % _SECRET_WORD),
+    # a command line: --x-password=value or --x-password value
+    re.compile(r"(?i)(--[\w-]*%s[\w-]*(?:=|\s+))(\"[^\"]*\"|'[^']*'|[^\s\"',\]]+)()" % _SECRET_WORD),
+    # a config line: key: value / key = value / "key": "value"
+    re.compile(r"(?i)((?:^|[\s{,])[\"']?:?[\w.-]*%s[\w.-]*[\"']?\s*(?:=|:)\s*[\"']?)([^\s\"',}]+)()" % _SECRET_WORD),
+    # a URL with a user and password
+    re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s/@:]+:)([^\s/@]+)(@)"),
+]
+
+
+# a key that names a setting about passwords or tokens, not one: password_encryption = scram-sha-256, token_expiry: 3600
+_SECRET_NOT_KEY = re.compile(r"(?i)(?:password|passwd|passphrase|secret|token|key)[_-](?:encryption|expir\w*|policy|(?:min|max)[_-]?\w*|length|timeout|lifetime|ttl|"
+                             r"\w*algorithm|enabled?|required?|type|auth\w*|history|reuse\w*|complexity|attempts|tries|retries|prompt|warn\w*|age|format|"
+                             r"validity|duration)[\"']?\s*[=:]\s*[\"']?$")
+# etc/nsswitch.conf: 'passwd: files sss' names where accounts are looked up
+_NSS_KEY = re.compile(r"(?:^|\s)(?:passwd|shadow|group)\s*:\s*$")
+_NSS_SOURCE = re.compile(r"^(?:files|sss|systemd|compat|db|nis|nisplus|ldap|winbind|altfiles|dns|hesiod|myhostname|resolve|mymachines)$")
+
+
+def mask_secrets(s):
+    """The line with the values of passwords, secrets, tokens and keys replaced by ********. File paths, empty values
+    and values sos or the program already masked are kept: they are evidence, not secrets. So are the values of settings
+    that are about passwords without being one (password_encryption, the passwd: line of nsswitch.conf)."""
+    if not s or not _SECRET_PRE.search(s):
+        return s
+
+    def sub(m):
+        v = m.group(2)
+        if _SECRET_NOT_KEY.search(m.group(1)) or (_NSS_KEY.search(m.group(1)) and _NSS_SOURCE.match(v)):
+            return m.group(0)
+        return m.group(0) if _SECRET_KEEP.match(v.strip("\"'")) else m.group(1) + "********" + m.group(3)
+    for rx in _SECRET_RX:
+        s = rx.sub(sub, s)
+    return s
+
+
+def cut_words(s, n):
+    """s cut to at most n characters at a word boundary, with '…' when anything was cut: never mid-word or mid-path."""
+    s = s or ""
+    if len(s) <= n:
+        return s
+    c = s[:n - 1]
+    sp = c.rfind(" ")
+    return (c[:sp] if sp > n // 2 else c).rstrip(" ,;:(") + "…"
+
+
 def clean(s, width=220):
-    s = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", ANSI.sub("", s)).rstrip()
+    s = mask_secrets(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", ANSI.sub("", s)).rstrip())
     return s if len(s) <= width else s[:width] + " …"
 
 
@@ -436,10 +489,11 @@ def syslog_years(text, ref):
     return a, b, cut
 
 
-def parse_when(s, ref=None):
+def parse_when(s, ref=None, anchored=False):
     """Best-effort timestamp parser for the formats that show up in a sosreport. Returns datetime or None.
     The line's own prefix wins: a journal line 'Nov  2 10:00:01 host app[1]: 2026-11-02T08:00:01Z ...' is 10:00 local,
-    not the 08:00 UTC the application printed inside it."""
+    not the 08:00 UTC the application printed inside it. anchored=True ignores a date found only deep inside the line
+    (a data value in a continued SQL statement, a changelog date), for spans that must come from the lines' own times."""
     s = s.strip()
     if s.startswith("-- "):                     # journal markers: -- Reboot --, -- Logs begin at … --
         return None
@@ -470,13 +524,102 @@ def parse_when(s, ref=None):
         if m and m.group(2) in MONTHS:
             d, mo, y, hh, mm, ss = m.groups()
             return datetime.datetime(int(y), MONTHS[mo], int(d), int(hh), int(mm), int(ss))
-        m = _ISO_NEAR.search(s) or _ISO_ANY.search(s)
+        m = _ISO_NEAR.search(s) or (None if anchored else _ISO_ANY.search(s))
         if m:
             y, mo, d, hh, mm, ss = m.groups()
             return datetime.datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0))
     except ValueError:
         return None
     return None
+
+
+_DB_TS = re.compile(r"^\s*(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d(?::\d\d)?)(?:\.\d+)?\s*(Z|[+-]\d\d(?::?\d\d)?)?\s*$")
+
+
+def db_host(v, ctx):
+    """A database timestamp in the host's time (what its logs show): db_utc plus the offset sos recorded."""
+    w = db_utc(v)
+    return w + datetime.timedelta(minutes=ctx.get("utc_offset") or 0) if w else w
+
+
+def db_utc(v):
+    """A database timestamp as UTC (naive datetime), or None. psql writes timestamptz with the session's offset
+    ('2026-11-06 07:00:10.82-07', '+05:30', '+00'): that offset is applied once here. A value without an offset is
+    taken as UTC, as Foreman and Pulp store it."""
+    v = (v or "").strip()
+    m = _DB_TS.match(v)
+    if not m:
+        return parse_when(v[:19].replace("T", " "))
+    w = parse_when("%s %s" % (m.group(1), m.group(2)))
+    off = m.group(3)
+    if w is None or not off or off == "Z":
+        return w
+    sign = -1 if off[0] == "-" else 1
+    digits = off[1:].replace(":", "")
+    mins = int(digits[:2]) * 60 + (int(digits[2:4]) if len(digits) >= 4 else 0)
+    return w - sign * datetime.timedelta(minutes=mins)
+
+
+_RHSM_HEAD = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d+ \[\w+\] ([\w.-]+:\d+):")
+_RHSM_STAMP = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")
+_RHSM_PROXY = re.compile(r"Connection built: (?:\S+ )*?https?_proxy=([^\s,]+)")
+_RHSM_BUILT = re.compile(r"Connection built: (?:\S+ )*?host=([^\s,]+)")         # 'Connection built: http_proxy=… host=…' too
+
+
+class RhsmPeers(object):
+    """Which server an rhsm.log line was talking to: the latest 'Connection built: host=' line before it, of the same
+    process ('rhsmcertd-worker:52585') when the log names processes; several programs write to it at once. A line without
+    the header (a traceback, yum's URL line) belongs to the header line above it. peer(pos) -> host or None (unknown)."""
+
+    def __init__(self, text):
+        self.text = text
+        self.by, self.all_, self.proxy = {}, ([], []), {}
+        for m in _RHSM_BUILT.finditer(text):
+            ls = text.rfind("\n", 0, m.start()) + 1
+            hm = _RHSM_HEAD.match(text, ls)
+            k = hm.group(1) if hm else None
+            p = self.by.setdefault(k, ([], []))
+            for lst in (p, self.all_):
+                lst[0].append(m.start())
+                lst[1].append(m.group(1).lower().rstrip(".:"))
+            px = _RHSM_PROXY.match(text, m.start())
+            if px:
+                self.proxy[m.start()] = px.group(1)
+        self.procs = any(k for k in self.by)
+
+    def proxy_of(self, pos):
+        """The proxy of the 'Connection built' line peer(pos) used, or None."""
+        if not self.procs:
+            pos_ = self.all_[0]
+        else:
+            pos_ = self.by.get(self.proc_at(pos), ([], []))[0]
+        i = bisect.bisect_left(pos_, pos)
+        return self.proxy.get(pos_[i - 1]) if i else None
+
+    def proc_at(self, pos):
+        ls = self.text.rfind("\n", 0, pos) + 1
+        for _ in range(60):
+            hm = _RHSM_HEAD.match(self.text, ls)
+            if hm:
+                return hm.group(1)
+            if _RHSM_STAMP.match(self.text, ls) or ls == 0:
+                return None                       # a dated line with no process name
+            ls = self.text.rfind("\n", 0, ls - 1) + 1
+        return None
+
+    def peer(self, pos):
+        if not self.procs:
+            pos_, hosts = self.all_
+        else:
+            pos_, hosts = self.by.get(self.proc_at(pos), ([], []))
+        i = bisect.bisect_left(pos_, pos)
+        return hosts[i - 1] if i else None
+
+
+def short_name(h):
+    """'sat1.example.lab' -> 'sat1'; an IP address stays whole."""
+    h = (h or "").strip().lower().rstrip(".")
+    return h if re.match(r"^[\d.]+$|^[0-9a-f:]+$", h) else h.split(".", 1)[0]
 
 
 NOISE_GLOBS = ["sos_reports/*", "sos_logs/*", "sos_strings/*", "*.json", "*.html", "*/ls_*", "*/ls_-*", "ls_*", "sos_commands/kernel/modinfo*",
@@ -606,6 +749,12 @@ def human(n):
         if n < 1024 or unit == "GB":
             return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
         n /= 1024.0
+
+
+def human_i(n):
+    """human() with the units named as what they are (1 GiB = 1024 MiB): for memory and disk amounts that are set beside
+    figures in other units (df's GB, podman's GB)."""
+    return re.sub(r"([KMG])B$", r"\1iB", human(n))
 # ---- v1 core: tree access, blocks, formatting -----------------------------------------
 
 def fmt_n(n):
@@ -1023,12 +1172,48 @@ def when_span(a, b, fmt="%b %d %H:%M"):
     return a.strftime(fmt) + " – " + b.strftime(fmt)
 
 
+# 'messages-20261018.gz: Oct 17 …': a line from a rotated copy, with the copy's name in front (read_log_family)
+_COPY_PREFIX = re.compile(r"^[\w.@+-]+?(?:\.(?:gz|xz|bz2)|[-.]\d{8}|\.\d+|\.log[-.][\w.-]+|\.\d{8}-\d{6}\.log): ")
+
+
+def unprefix(l):
+    m = _COPY_PREFIX.match(l)
+    return l[m.end():] if m else l
+
+
+def _line_times(pick, ref):
+    """Times of the lines from their own timestamps; a date found only inside the text (a continued SQL statement holding a
+    2022 changelog date) counts only when no line has a timestamp of its own."""
+    ts = [t for t in (parse_when(unprefix(l), ref, anchored=True) for l in pick) if t is not None]
+    return ts or [t for t in (parse_when(unprefix(l), ref) for l in pick) if t is not None]
+
+
 def span_of(lines, ctx):
     """first … last time among the lines. Logs are written in time order, so for long lists only the first and last
     few hundred lines are parsed."""
     ref = ref_time(ctx)
     pick = lines if len(lines) <= 4000 else list(lines[:300]) + list(lines[-300:])
-    ts = [t for t in (parse_when(l, ref) for l in pick) if t is not None]
+    ts = _line_times(pick, ref)
+    if not ts:
+        return ""
+    a, b = min(ts), max(ts)
+    if a == b:
+        return "at %s" % a.strftime("%Y-%m-%d %H:%M")
+    return "first %s · last %s" % (a.strftime("%Y-%m-%d %H:%M"), b.strftime("%Y-%m-%d %H:%M"))
+
+
+def span_parts(parts, ctx):
+    """span_of over lines from several files: each file's lines are in time order, the files need not be (PostgreSQL
+    names its logs by weekday), so each file is spanned on its own and the earliest and latest are kept."""
+    ref = ref_time(ctx)
+    ts = []
+    for lines in parts:
+        if not lines:
+            continue
+        pick = lines if len(lines) <= 4000 else list(lines[:300]) + list(lines[-300:])
+        got = _line_times(pick, ref)
+        if got:
+            ts += [min(got), max(got)]
     if not ts:
         return ""
     a, b = min(ts), max(ts)
@@ -1064,14 +1249,30 @@ _SQ_WS = re.compile(r"\s+")
 _SQ_REP = {"time": "TIME", "date": "DATE", "uuid": "UUID", "ip": "IP", "hex": "HEX", "num": "N"}
 
 
-@functools.lru_cache(maxsize=1 << 16)
-def squash(s):
-    """Light normaliser for error texts: hide times, ids, addresses and long numbers, keep hostnames and ports."""
+def _squash_full(s):
     s = _SQ1.sub(lambda m: _SQ_REP[m.lastgroup], s)
     if "::" in s or s.count(":") >= 7:
         s = _SQ_IP6.sub("IP", s)
     s = _SQ_RETRY.sub(r"\1 N", s)
-    return _SQ_WS.sub(" ", s).strip()[:160]
+    return _SQ_WS.sub(" ", s).strip()
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def squash(s):
+    """Light normaliser for error texts: hide times, ids, addresses and long numbers, keep hostnames and ports."""
+    return _squash_full(s)[:160]
+
+
+def cut_mark(key, text):
+    """key (a text squash() made, at most 160 characters) for display: when squash cut it (text, the message it was made
+    from, squashes to something longer), it ends with '…', so a cut message is never read as a whole one. Nothing of the
+    key is taken away: it is what the lines are grouped by and searched for."""
+    if len(_squash_full(text)) <= 160 or key.endswith("…"):       # not cut, or the key already ends in an ellipsis
+        return key
+    return key.rstrip() + "…"
+
+
+CUT_MIN = 20     # a long block is cut only when at least this many lines would be hidden; a shorter one shows whole
 
 
 def fold(b, approx=None):
@@ -1098,7 +1299,11 @@ def cat(t, title, cands, learn=None, nocomments=False, keep=None, limit=MAX_READ
         cmd = "grep -iE '%s' %s" % (keep, rel)
     if PG_ERROR.search(lines[0] if lines else "") and len(lines) <= 3 and "Status" not in text:
         return block(title, cmd, src=[rel], learn=learn, error="\n".join(lines))
-    return block(title, cmd, lines, [rel], learn=learn, empty="(empty file)")
+    # a file that has lines, none of which is shown (all comments, or none matches), is not an empty file: say what it holds
+    n_all = len(text.splitlines())
+    empty = "(empty file)" if not n_all or not (nocomments or keep) else \
+        ("(0 of the %s of %s match)" % (plural(n_all, "line"), rel)) if keep else ("(no setting: the %s of %s are comments or blank)" % (plural(n_all, "line"), rel))
+    return block(title, cmd, lines, [rel], learn=learn, empty=empty)
 
 
 def grep(t, ctx, title, cands, pattern, learn=None, tail=True, last=None, flags=re.I, count=False, largest=False):
@@ -1114,7 +1319,7 @@ def grep(t, ctx, title, cands, pattern, learn=None, tail=True, last=None, flags=
     cmd = "grep %s '%s' %s" % (opt, shown_pat, rel) + (" | tail -%d" % last if last else "") + " | tac"
     lines = (hits[-last:] if last else hits)[::-1]          # newest first
     note = " · ".join(x for x in ((plural(len(hits), "matching line")) if hits else "", span_of(hits, ctx)) if x)
-    return block(title, cmd, lines, [rel], learn=learn, note=note, empty="(no matching lines)")
+    return block(title, cmd, lines, [rel], learn=learn, note=note, empty="(%s)" % read_note(t, rel, text, ctx, zero="no matching line"))
 
 
 def plural(n, word, words=None):
@@ -1132,6 +1337,14 @@ def na_section(reason):
 # ---- v2 Learn: playbooks, known error strings, certificates, diagrams --------------------
 
 
+# where a log and the catalog may differ for the same message: the spaces after a full stop or colon (one or two), and a
+# bracket or quote the program put around its library's text ('failed: [Unspecified GSS failure.  Minor code')
+
+
+# a program can put its own key=value token between two of the message's ('SSL_connect returned=1 errno=0
+# peeraddr=10.0.0.5:443 state=error: ...'): after a key=value token, more such tokens may follow
+
+
 # ---- where a known string shows up in a sosreport --------------------------------------
 
 # (pattern over the string's "where", files to check, case-insensitive?)
@@ -1141,7 +1354,183 @@ def sig_applies(s, role):
     return s["use"] and (s.get("role", "any") == "any" or role in ("satellite", "capsule"))
 
 
+SUCCESS_ROW = re.compile(rb"(?:^|[,|])\s*success\s*(?:[,|]|$)")
+
+
+def _containers(frags):
+    """For each fragment, the shortest other fragments that contain it: 'Unable to detect features' sits inside
+    'Unable to detect features ([RestClient::SSLCertificateNotVerified]', so a line with the longer one counts once."""
+    out = {}
+    fl = sorted(set(frags), key=len)
+    for i, a in enumerate(fl):
+        cont = [b for b in fl[i + 1:] if a in b and len(b) > len(a)]
+        minimal = [b for b in cont if not any(c != b and c in b for c in cont)]
+        if minimal:
+            out[a] = minimal
+    return out
+
+
+KS_PIECE = 16 * 1024 * 1024
+
+
+_LINE_RX = {}
+
+
+def _line_rx(pat):
+    if pat not in _LINE_RX:
+        _LINE_RX[pat] = re.compile(pat.encode("utf-8"))
+    return _LINE_RX[pat]
+
+
 _MON3 = frozenset(m.encode() for m in ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"))
+_TIME_CACHE = {}
+_ROW_DATE = re.compile(rb"(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)")
+
+
+def _line_time(data, ls, ref, table, off, back=40):
+    """The time of the line starting at ls: its own leading time, else that of the nearest line above it that has one
+    (a backtrace or a wrapped table row belongs to the entry above). In a task table it is the row's first date, its
+    started_at, which the database writes in UTC: shifted by the host's offset to read like the logs."""
+    pos = ls
+    for _ in range(back):
+        le = data.find(b"\n", pos)
+        le = len(data) if le < 0 else le
+        if table:
+            m = _ROW_DATE.search(data, pos, min(le, pos + 4000))
+            if m:
+                try:
+                    return datetime.datetime(*[int(x) for x in m.groups()]) + datetime.timedelta(minutes=off)
+                except ValueError:
+                    return None
+        else:
+            head = data[pos:min(le, pos + 100)]
+            # a leading ISO or syslog time: lines that share their first 16 bytes share the minute, so it is read once
+            key = head[:16] if (head[:4].isdigit() or head[:3] in _MON3) else None
+            if key is not None and key in _TIME_CACHE:
+                w = _TIME_CACHE[key]
+            else:
+                w = parse_when(head.decode("utf-8", "replace"), ref)
+                if key is not None:
+                    if len(_TIME_CACHE) > 200000:
+                        _TIME_CACHE.clear()
+                    _TIME_CACHE[key] = w
+            if w:
+                return w
+        if pos == 0:
+            return None
+        pos = data.rfind(b"\n", 0, pos - 1) + 1
+    return None
+
+
+class _When(object):
+    """When one string was seen in one file: first and last time, lines per day, lines in the part of a year-less log
+    that is over 12 months old (no year to place them by), and lines with no time anywhere near them."""
+    __slots__ = ("first", "last", "days", "old", "notime")
+
+    def __init__(self):
+        self.first = self.last = None
+        self.days, self.old, self.notime = {}, 0, 0
+
+    def add(self, w, old):
+        if old:
+            self.old += 1
+        elif w is None:
+            self.notime += 1
+        else:
+            if self.first is None or w < self.first:
+                self.first = w
+            if self.last is None or w > self.last:
+                self.last = w
+            d = w.date()
+            self.days[d] = self.days.get(d, 0) + 1
+
+
+def _count_file(job):
+    """Count byte fragments in one whole file, read in pieces cut at line ends (no fragment spans a line), and note
+    when each counted line was written. Returns (rel, {fragment: [count, line of the first match or None]}, late,
+    {fragment: _When}); counts None for binary or unreadable files."""
+    root, rel, frags, table, deadline = job[:5]
+    ref, off = (job[5], job[6]) if len(job) > 6 else (None, 0)
+    dupc = dup_compile(job[7], root) if len(job) > 7 and job[7] and ref is not None else None      # 6.20: lines that the unit's own journal file also holds
+    import time
+    counts = dict((f, [0, None]) for f in frags)
+    whens = dict((f, _When()) for f in frags)
+    plain = [f for f in frags if not isinstance(f, tuple)]
+    conts = _containers(plain)                 # an occurrence inside a longer known string is that string's, not this one's
+    full = os.path.join(root, rel)
+    ycut = 0 if table or ref is None else file_year_cut(full, ref)
+    _TIME_CACHE.clear()                        # a year-less time depends on the reference: never carried from one report to another
+    lines_before, bytes_before, rest, first = 0, 0, b"", True
+    try:
+        fh = open_log(full) if COMPRESSED.search(rel) else open(full, "rb")
+    except (OSError, EOFError):
+        return rel, None, False, {}
+    with fh:
+        while True:
+            if time.time() > deadline:
+                return rel, None, True, {}
+            chunk = fh.read(KS_PIECE)
+            if first:
+                if b"\0" in chunk[:4096]:
+                    return rel, None, False, {}
+                first = False
+            if not chunk and not rest:
+                break
+            data = rest + chunk
+            if chunk:
+                cut = data.rfind(b"\n") + 1
+                if cut == 0:                       # one line longer than a piece: keep reading
+                    rest = data
+                    continue
+                data, rest = data[:cut], data[cut:]
+            else:
+                rest = b""
+            size = len(data)
+            if table:
+                data = b"\n".join(l for l in data.split(b"\n") if not SUCCESS_ROW.search(l))
+            if dupc:                    # counted in the unit's file: blanked here, so that line numbers and offsets stay
+                data = b"\n".join(b" " * len(l) if b"]: " in l[:200] and is_dup(l.decode("utf-8", "replace"), dupc, ref) else l for l in data.split(b"\n"))
+            for f, c in counts.items():
+                wh = whens[f]
+                if isinstance(f, tuple):               # a fragment with a line check: count the lines that pass it
+                    frag, lrx = f[0], _line_rx(f[1])
+                    pos, seen = data.find(frag), -1
+                    while pos >= 0:
+                        ls = data.rfind(b"\n", 0, pos) + 1
+                        le = data.find(b"\n", pos)
+                        le = len(data) if le < 0 else le
+                        if ls != seen and lrx.search(data[ls:le]):
+                            if c[1] is None and not table:
+                                c[1] = lines_before + data.count(b"\n", 0, ls) + 1
+                            c[0] += 1
+                            wh.add(_line_time(data, ls, ref, table, off), bool(ycut) and bytes_before + ls < ycut)
+                        seen = ls
+                        pos = data.find(frag, le)
+                    continue
+                n = data.count(f)
+                if n:
+                    if c[1] is None and not table:
+                        c[1] = lines_before + data.count(b"\n", 0, data.find(f)) + 1
+                    c[0] += n
+                    pos, seen, w = data.find(f), -1, None
+                    longer = [(b, b.find(f)) for b in conts.get(f, [])]
+                    while pos >= 0:
+                        if not any(pos - o >= 0 and data.startswith(b, pos - o) for b, o in longer):
+                            ls = data.rfind(b"\n", 0, pos) + 1
+                            if ls != seen:
+                                w, seen = _line_time(data, ls, ref, table, off), ls
+                            wh.add(w, bool(ycut) and bytes_before + ls < ycut)
+                        pos = data.find(f, pos + len(f))
+            lines_before += data.count(b"\n")
+            bytes_before += size
+            if not chunk:
+                break
+    return rel, counts, False, dict((f, (w.first, w.last, w.days, w.old, w.notime)) for f, w in whens.items())
+
+
+FITS_FILES, FITS_READ = 30, 4 * 1024 * 1024
+# a cause (the start of its text in the catalog) -> a file glob and a regex: a matching line in a report says this cause,
+# of several the catalog gives for one string, is the one that report shows
 
 
 # ---- certificates ----------------------------------------------------------------------
@@ -1161,6 +1550,22 @@ CERT_FILES = [
     ("etc/rhsm/ca/redhat-uep.pem", "subscription-manager trusts the vendor CDN with this"),
     ("etc/pki/consumer/cert.pem", "this host's identity (after registration)"),
 ]
+# Satellite 6.20 (containerized): sos copies these out of the containers (sos_containers/<container>/...). The web server's own
+# certificate (etc/pki/httpd/certs) and var/lib/foremanctl/certs are only listed by sos.
+CERT_FILES_620 = [
+    ("etc/pki/httpd/certs/katello-apache.crt", "web server certificate (443)"),
+    ("etc/pki/httpd/certs/katello-server-ca.crt", "server CA: clients trust it for 443"),
+    ("etc/pki/httpd/certs/katello-default-ca.crt", "default CA: signs client and Capsule certs"),
+    ("sos_containers/foreman/etc/foreman/katello-default-ca.crt", "default CA, as the foreman container has it"),
+    ("sos_containers/foreman/etc/foreman/client_cert.pem", "Satellite's client cert to Capsules (foreman container)"),
+    ("sos_containers/foreman/etc/foreman/db-ca.crt", "CA the foreman container checks the database with"),
+    ("sos_containers/foreman-proxy/etc/foreman-proxy/ssl_cert.pem", "smart proxy server cert (foreman-proxy container)"),
+    ("sos_containers/foreman-proxy/etc/foreman-proxy/ssl_ca.pem", "smart proxy checks Satellite's client cert (foreman-proxy container)"),
+    ("sos_containers/foreman-proxy/etc/foreman-proxy/foreman_ssl_cert.pem", "smart proxy's client cert to Satellite (foreman-proxy container)"),
+    ("sos_containers/foreman-proxy/etc/foreman-proxy/foreman_ssl_ca.pem", "smart proxy checks Satellite (443) with this (foreman-proxy container)"),
+    ("sos_containers/candlepin/etc/candlepin/certs/candlepin-ca.crt", "Candlepin CA (candlepin container)"),
+]
+SERVER_CERT_FILES_620 = ("etc/pki/httpd/certs/katello-apache.crt", "sos_containers/foreman-proxy/etc/foreman-proxy/ssl_cert.pem")
 PEM_RX = re.compile(r"-----BEGIN (TRUSTED )?CERTIFICATE-----.+?-----END (?:TRUSTED )?CERTIFICATE-----", re.S)
 PKCS7_RX = re.compile(r"-----BEGIN PKCS7-----")
 
@@ -1334,6 +1739,10 @@ def cert_inventory(t, ctx):
         certs = read_certs(t, rel)
         if certs is not None:
             inv.append((rel, label, certs))
+    for rel, label in CERT_FILES_620 if ctx.get("containerized") else []:
+        certs = read_certs(t, rel)
+        if certs:                               # a copy that holds no certificate (an empty placeholder in the container) is left out
+            inv.append((rel, label, certs))
     for rel in sorted(t.glob("etc/pki/entitlement/*.pem")):
         if "-key" not in rel:
             certs = read_certs(t, rel)
@@ -1396,7 +1805,7 @@ def trust_direction(title, server_t, server_rels, client_t, client_rel, server_n
 def capsule_points_at(ct):
     """[(file, host)] for where a Capsule report says its Satellite is."""
     found = []
-    tx, rel = ct.read(["etc/foreman-proxy/settings.yml"])
+    tx, rel = ct.read(["etc/foreman-proxy/settings.yml", "sos_containers/foreman-proxy/etc/foreman-proxy/settings.yml"])      # the second: a 6.20 Capsule
     if tx:
         m = re.search(r"^\s*:foreman_url:\s*['\"]?https?://([^/:'\"\s]+)", tx, re.M)
         if m:
@@ -1562,7 +1971,7 @@ def cert_facts(t, ctx, inv, ref):
     host = ctx.get("hostname") or ""
     by_rel = dict((rel, certs) for rel, _, certs in inv)
     if host and host != "unknown":
-        for rel in SERVER_CERT_FILES:
+        for rel in SERVER_CERT_FILES + (SERVER_CERT_FILES_620 if ctx.get("containerized") else ()):
             cs = [c for c in by_rel.get(rel) or [] if "error" not in c]
             if cs:
                 names = [dn_cn(cs[0].get("subject"))] + [v for k, v in cs[0].get("subjectAltName", ()) if k == "DNS"]
@@ -1572,7 +1981,7 @@ def cert_facts(t, ctx, inv, ref):
     subjects = set(dn_str(c.get("subject")) for _, c in distinct.values())
     told = set()
     for rel, _, certs in inv:
-        if not rel.startswith(CHAIN_PREFIXES):
+        if not rel.startswith(CHAIN_PREFIXES + (("etc/pki/httpd/", "sos_containers/foreman/etc/foreman/", "sos_containers/foreman-proxy/etc/foreman-proxy/") if ctx.get("containerized") else ())):
             continue
         for c in certs:
             if "error" in c:
@@ -1618,14 +2027,18 @@ def s03_certs(t, ctx):
         for title, prefixes in CERT_GROUPS:
             if not title.startswith("Satellite ↔ Capsule"):
                 continue                     # every certificate's dates are under Potential issues, in the certificate check
+            if ctx.get("containerized"):       # 6.20: the same files, as sos copied them out of the containers
+                prefixes = prefixes + ("sos_containers/foreman/etc/foreman/", "sos_containers/foreman-proxy/etc/foreman-proxy/")
             grp = [x for x in inv if x[0].startswith(prefixes)]
             if not grp:
                 continue
             lines, refs = _cert_rows(grp, ref, seen_fp)
-            cmd = "for f in %s; do echo \"== $f\"; openssl crl2pkcs7 -nocrl -certfile $f | openssl pkcs7 -print_certs -noout; done%s" % (" ".join(r for r, _, _ in grp[:4]),
-                  ("   # and %d more files" % (len(grp) - 4)) if len(grp) > 4 else "")
+            # every file of the block is in the command (before: the first four, the rest as a comment)
+            cmd = "for f in %s; do echo \"== $f\"; openssl crl2pkcs7 -nocrl -certfile $f | openssl pkcs7 -print_certs -noout; done%s" % (" ".join(r for r, _, _ in grp[:16]),
+                  ("   # and %d more files" % (len(grp) - 16)) if len(grp) > 16 else "")
             out.append(block(title, cmd, lines, [r for r, _, _ in grp], approx=True, learn="cert-trust", refs=refs,
-                             note="one row per certificate · DAYS: collection date to expiry · ← issuer"))
+                             note="one row per certificate in these %s · DAYS: collection date to expiry · ← issuer · every certificate "
+                                  "in the report (%d files) is listed under POTENTIAL ISSUES, certificate check" % (plural(len(grp), "file"), len(inv))))
         if not out:
             out.append(block("certificate files", "ls %s 2>/dev/null" % " ".join(r for r, _, _ in inv), [r for r, _, _ in inv], [r for r, _, _ in inv], approx=True,
                              learn="cert-trust", note="their dates and whether each was valid at collection are under Potential issues"))
@@ -1661,6 +2074,12 @@ def s03_certs(t, ctx):
 # ---- the Satellite map on the Learn home page -----------------------------------------------
 # Each box: where it sits (column, row on a 6 x 3 grid), the systemd units that are it, the logs whose known strings
 # count for it (only strings of its own playbooks), and its playbooks. "outside" boxes are never on this host.
+
+# The card that explains each box (a box without one opens its first playbook), the Potential Issues that belong to a
+# box, the hammer ping services that are a box, and the words that tie a task to a box.
+# Satellite 6.20: the logs of each box are its unit's journal file, or the unit's lines in the system log; PostgreSQL's are in its data volume
+# (a known string found in var/log/messages counts for the boxes that list that file, as on 6.19: the file does not say which unit wrote the line)
+# How each part works, in one or two sentences, for its Learn page.
 
 
 def unit_states(t):
@@ -1698,11 +2117,15 @@ HTTPD_ERR = ["var/log/httpd/error_log", "var/log/httpd/foreman-ssl_error_ssl.log
 PROXY_LOG = ["var/log/foreman-proxy/proxy.log"]
 PG_LOGS = ["var/lib/pgsql/data/log/*.log", "var/lib/pgsql/data/pg_log/*.log", "var/opt/rh/rh-postgresql12/lib/pgsql/data/log/*.log"]
 PG_CONF = ["var/lib/pgsql/data/postgresql.conf", "var/opt/rh/rh-postgresql12/lib/pgsql/data/postgresql.conf"]
+# Satellite 6.20: PostgreSQL runs in a container and keeps its logs and configuration in the data volume (read after the above)
+PG_LOGS_620 = ["var/lib/pgsql/data/userdata/log/*.log"]
+PG_CONF_620 = ["var/lib/pgsql/data/userdata/postgresql.conf"]
 ANSWERS = ["etc/foreman-installer/scenarios.d/satellite-answers.yaml", "etc/foreman-installer/scenarios.d/capsule-answers.yaml"]
 SCENARIO = ["etc/foreman-installer/scenarios.d/satellite.yaml", "etc/foreman-installer/scenarios.d/capsule.yaml"]
 
 
 ALL_LINES = 500      # a block that lists every matching line stops here and says how many more there are
+PULP_STATUS_ROWS = 60   # Pulp status lists this many workers or apps of one kind, then says how many more the file holds
 
 
 def upto(lines, n=None):
@@ -1753,6 +2176,1345 @@ def read_copies(t, pattern, current=None):
 
 def copies_note(got, left):
     return join_notes("read %s" % plural(len(got), "file") if len(got) > 1 else "", ("%s not read" % plural(len(left), "older copy", "older copies")) if left else "")
+
+
+FAMILY_DAYS = 90           # rotated copies whose last line is older than this many days before collection are not read
+
+
+def _edge_times(text, ref, n=200):
+    """(first, last) time found in the first and the last n lines of a log text."""
+    lines = text.splitlines()
+    first = next((w for w in (parse_when(l[:100], ref) for l in lines[:n]) if w), None)
+    last = next((w for w in (parse_when(l[:100], ref) for l in reversed(lines[-n:])) if w), None)
+    return first, last
+
+
+def _copies_back(t, rel, ref):
+    """The first time in the oldest rotated copy of rel (messages-20261009.gz) that checks read (within FAMILY_DAYS), from
+    its first 64 KB, or None."""
+    cut = (ref - datetime.timedelta(days=FAMILY_DAYS)).strftime("%Y%m%d")
+    dated, older = [], 0
+    for f in t.glob(rel + "-*"):
+        m = re.search(r"-(20\d{6})(?:\.(?:gz|xz|bz2))?$", f)
+        if m and m.group(1) >= cut:
+            dated.append((m.group(1), f))
+        elif m:
+            older += 1
+    t._copies_older = getattr(t, "_copies_older", {})
+    t._copies_older[rel] = older            # copies in the report older than the checks read: the header says they exist
+    if not dated:
+        return None
+    f = min(dated)[1]
+    try:
+        with open_log(os.path.join(t.root, f)) as fh:
+            head = fh.read(64 * 1024).decode("utf-8", "replace")
+    except Exception:
+        return None
+    return next((x for x in (parse_when(l, ref) for l in head.splitlines()[:200]) if x), None)
+
+
+def current_only(t, rel):
+    """'current file only; 3 older copies not read' for a block that reads one log whose rotated copies the report also
+    holds, so its count is not taken for the whole history; '' when there are none."""
+    if not rel:
+        return ""
+    copies = [f for f in t.glob(rel + "*") if f != rel and not f.endswith((".tailed", ".orig"))]
+    return ("current file only; %s not read" % plural(len(copies), "older copy", "older copies")) if copies else ""
+
+
+def read_log_family(t, cands, ctx, pattern=None, budget=COPIES_TOTAL, since=None):
+    """A log and its rotated copies, for checks that must not stop at the current file.
+    cands: the current file's candidates (as for t.read); pattern: the glob of the copies (default: the current file's
+    name followed by anything). The current file comes first, then the copies newest first; a copy whose last line is
+    older than `since` (default FAMILY_DAYS before collection) ends the reading, as do COPIES_TOTAL / COPIES_FILES.
+    Returns (chunks [(rel, text)], left [rel] (not read), covers: '3 files, 2026-09-01 → 2026-11-02 · 4 older copies not read')."""
+    ref = ref_time(ctx or {})
+    if since is None:
+        since = ref - datetime.timedelta(days=FAMILY_DAYS)
+    text, rel = t.read(cands, tail=True, limit=LOG_READ)
+    if rel is None:                     # only rotated copies were collected (sos kept rhsm.log.gz, not rhsm.log)
+        rel = next((c for c in cands if "*" not in c), cands[0])
+    pattern = pattern or rel + "*"
+    key = (tuple(cands), pattern, budget, since)
+    memo = getattr(t, "_families", None)
+    if memo is None:
+        memo = t._families = {}
+    if key in memo:
+        return memo[key]
+    files = [f for f in t.glob(pattern) if not ARCHIVE.search(f) and f != rel]
+
+    def mtime(r):
+        try:
+            return os.path.getmtime(os.path.join(t.root, r))
+        except OSError:
+            return 0
+    files = sorted(files, key=lambda r: (mtime(r), r), reverse=True)
+    # the name says the order when every copy has one: messages-20261025 (date) or production.log.2 (.1 is newest).
+    # File times change when a report is copied or unpacked.
+    dated = [re.search(r"(?<!\d)(20\d{6})(?!\d)", r.rsplit("/", 1)[-1]) for r in files]
+    numbered = [re.search(r"\.(\d{1,4})(?:\.(?:gz|xz|bz2))?$", r) for r in files]
+    if files and all(dated):
+        files = [r for _, r in sorted(zip([m.group(1) for m in dated], files), reverse=True)]
+    elif files and all(numbered):
+        files = [r for _, r in sorted(zip([int(m.group(1)) for m in numbered], files))]
+    chunks, left, total, old = [], [], 0, 0
+    if text is not None:
+        chunks.append((rel, text))
+        total += len(text)
+    for i, r in enumerate(files):
+        if total >= budget or len(chunks) >= COPIES_FILES:
+            left.extend(files[i:])
+            break
+        if COMPRESSED.search(r):
+            try:
+                with open_log(os.path.join(t.root, r)) as fh:
+                    data = fh.read(LOG_READ)
+                ct = data.decode("utf-8", "replace")
+            except Exception:           # a damaged copy: the others are still read
+                left.append(r)
+                continue
+        else:
+            ct, _ = t.read([r], tail=True, limit=LOG_READ)
+            if ct is None:
+                continue
+        _, last = _edge_times(ct, ref)
+        if last is not None and last < since:      # older than the window: this one and every older copy stay unread
+            old = len(files) - i
+            left.extend(files[i:])
+            break
+        total += len(ct)
+        chunks.append((r, ct))
+    spans = [w for _, ct in chunks for w in _edge_times(ct, ref) if w]
+    parts = [plural(len(chunks), "file") if len(chunks) != 1 else chunks[0][0].rsplit("/", 1)[-1] if chunks else "no file"]
+    if spans:
+        a, b = min(spans), max(spans)
+        parts.append("%s → %s" % (a.strftime("%Y-%m-%d"), b.strftime("%Y-%m-%d")) if a.date() != b.date() else a.strftime("%Y-%m-%d"))
+    covers = " ".join(parts)
+    if old:
+        covers += " · %s older than %d days not read" % (plural(old, "copy", "copies"), FAMILY_DAYS)
+    elif left:
+        covers += " · %s not read (size limit)" % plural(len(left), "older copy", "older copies")
+    res = (chunks, left, covers)
+    if total <= 64 * 1024 * 1024:       # a big family is read again rather than kept: the Tree cache holds the current files
+        memo[key] = res
+    return res
+
+
+# ---- Satellite 6.20 (containerized): the services run in podman containers and log to the journal ------------------
+# sos writes one journal file per Satellite unit (sos_commands/<plugin>/journalctl_--no-pager_--unit_<unit>), kept from
+# its newest end; rsyslog puts the same lines in var/log/messages, which often reaches further back. A block reads the
+# 6.19 file first, as before; only when that is not in the report, and the report is containerized, it reads the 6.20
+# source: the unit's journal file or var/log/messages, whichever reaches further back (never both: no line twice).
+J620_PRE = r"^[A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} [^ ]+ "       # 'Dec 08 10:51:37 host ' (journalctl) or 'Dec  8 …' (messages)
+J620_FULL = "sos_commands/logs/journalctl_--no-pager"
+J620_MSGS = "var/log/messages"
+# key: (the 6.19 log it stands for, the unit name of its journal file (None: no file of its own), the tag on its lines,
+# the start of the text kept after the prefix ('' for any)). Tag and start are written so grep -E / sed -E read them
+# as Python does.
+J620 = {
+    "prod": ("production.log", r"^foreman(\.service)?$", "foreman", ""),
+    "proxy": ("proxy.log", r"^foreman-proxy(\.service)?$", "foreman-proxy", ""),
+    "candlepin": ("candlepin.log", r"^candlepin(\.service)?$", "candlepin", ""),
+    "cp_error": ("error.log", r"^candlepin(\.service)?$", "candlepin", ""),
+    "httpd_access": ("httpd access log", None, "httpd-(ssl-)?access", ""),
+    "httpd_error": ("httpd error log of the Satellite virtual hosts", None, "httpd-(ssl-)?error", ""),
+    "cron": ("cron.log", r"^foreman-recurring", "foreman-recurring-[a-z]+", ""),
+    "dynflow": ("Dynflow log", r"^dynflow-sidekiq", "dynflow-sidekiq[a-z0-9@._-]*", ""),
+}
+J620_LABEL = {"httpd_access": "httpd-ssl-access and httpd-access", "httpd_error": "httpd-ssl-error and httpd-error",       # the tag as words, where it is a pattern
+              "cron": "foreman-recurring-*", "dynflow": "dynflow-sidekiq-*"}
+# The candlepin container writes two things under one tag: Candlepin's own log (lines that start with a date, and the
+# lines of a Java stack trace under them, which have no date) and Tomcat's access lines ('ADDR - - [time] "GET …').
+# 'cp': the log without the access lines (candlepin.log). 'cperr': of that, the ERROR records with the lines under
+# them (error.log is the ERROR-level copy of candlepin.log).
+J620_KIND = {"candlepin": "cp", "cp_error": "cperr"}
+_CP_ACCESS = re.compile(r"^[^ ]+ - - \[")
+_CP_DATED = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2} ")
+_CP_ERROR = re.compile(r"^[0-9-]+ [0-9:,.]+ (\[[^]]*\] )*ERROR ")
+# the Satellite units of a containerized report, and the tag their lines carry (journal coverage, check logspan, Search)
+J620_UNITS = (("foreman.service", "foreman"), ("dynflow-sidekiq", "dynflow-sidekiq[a-z0-9@._-]*"), ("foreman-proxy.service", "foreman-proxy"),
+              ("candlepin.service", "candlepin"), ("pulp-api.service", "pulp-api"), ("pulp-content.service", "pulp-content"),
+              ("pulp-worker@.service", "pulp-worker(-[0-9]+)?"), ("postgresql.service", "postgres(ql)?"), ("valkey.service", "valkey(-server)?"))
+_J620_FILE = re.compile(r"^(?:foreman|dynflow-sidekiq|foreman-proxy|candlepin|pulp-|postgresql|valkey|redis)")
+_J620_RX = {}
+
+
+def containerized(t, rpms=None):
+    """Why this report is a containerized Satellite (6.20 and later, run by foremanctl), or '' when it is not."""
+    why = []
+    if t.listdir("sos_commands/foremanctl"):
+        why.append("sos_commands/foremanctl/ is present")
+    if t.exists("etc/containers/systemd/foreman.container"):
+        why.append("etc/containers/systemd/foreman.container is present")
+    if rpms is None:
+        rpms = t.read(["installed-rpms"], limit=16 * 1024 * 1024)[0] or ""
+    m = re.search(r"^(satellitectl-\d[\w.-]*?)(?:\.noarch)?\s", rpms, re.M)
+    if m:
+        why.insert(0, "%s rpm" % m.group(1))
+    return "; ".join(why)
+
+
+def image_versions(t):
+    """The satellite-version labels of the container images and containers sos inspected: [(version, file)]. sos's own
+    masking can cut a quoted string and leave the JSON broken: such a file is searched line by line instead."""
+    out = []
+    for r in t.glob("sos_commands/podman/images/podman_inspect_*") + t.glob("sos_commands/podman/containers/podman_inspect_*"):
+        tx, _ = t.read([r], limit=4 * 1024 * 1024)
+        v = None
+        try:
+            data = json.loads(tx or "")
+            for d in (data if isinstance(data, list) else [data]):
+                v = v or (((d or {}).get("Config") or {}).get("Labels") or {}).get("satellite-version")
+        except ValueError:
+            m = re.search(r'"satellite-version"\s*:\s*"([^"]+)"', tx or "")
+            v = m.group(1) if m else None
+        if v:
+            out.append((v, r))
+    return out
+
+
+def _vkey(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+
+
+def detect_620(t, ctx, rpms):
+    """Role and version of a containerized Satellite or Capsule: called only when no rpm said what the host is."""
+    why = containerized(t, rpms)
+    if not why:
+        return False
+    params, _ = t.read(["var/lib/foremanctl/parameters.yaml"])
+    feats, _ = t.read(["sos_commands/foremanctl/foremanctl_features"])
+    mf = re.search(r"^\s*flavor:\s*['\"]?([\w-]+)", params or "", re.M)
+    sat = (mf.group(1) == "satellite") if mf else (bool(re.search(r"^foreman\s+enabled\b", feats or "", re.M)) or t.exists("etc/containers/systemd/foreman.container"))
+    vers = image_versions(t)
+    mv = re.search(r"^satellitectl-(\d+\.\d+(?:\.\d+)?)", rpms, re.M)
+    ver = max((v for v, _ in vers), key=_vkey) if vers else (mv.group(1) if mv else None)
+    ctx.update(role="satellite" if sat else "capsule", satellite=ver, containerized=True,
+               role_why=why + ("; flavor: %s in var/lib/foremanctl/parameters.yaml" % mf.group(1) if mf else ""))
+    return True
+
+
+def unit_journals(t):
+    """[(unit, file)] for sos's per-unit journal files. The unit names are in the file name after --unit_ (one file can
+    name two units); a unit glob such as pulp-worker@* is written pulp-worker_.service."""
+    return [(u, r) for r in t.glob("sos_commands/*/journalctl_--no-pager_--unit_*") for u in r.split("_--unit_")[1:]]
+
+
+def _j620_rx(tag, lead=""):
+    k = (tag, lead)
+    if k not in _J620_RX:
+        _J620_RX[k] = re.compile("(?P<p>%s(?:%s)\\[[0-9]+\\]: )%s(?P<m>.*)$" % (J620_PRE, tag, "(?=%s)" % lead if lead else ""), re.M)
+    return _J620_RX[k]
+
+
+def journal_unprefix(text, tag, lead=""):
+    """The lines of one tag in a journal or syslog text, with 'Mon DD HH:MM:SS host tag[pid]: ' taken off, so the parsers
+    of the 6.19 log files read them: (stripped lines, the lines as they are in the file). Other lines (other units,
+    systemd, podman, '-- No entries --') are left out."""
+    out, raw = [], []
+    for m in _j620_rx(tag, lead).finditer(text or ""):
+        out.append(m.group("m"))
+        raw.append(m.group(0))
+    return out, raw
+
+
+def j620_kind(lines, raw, kind):
+    """journal_unprefix's two lists cut down to one kind of Candlepin line (J620_KIND); any other kind: as they are."""
+    if kind not in ("cp", "cperr"):
+        return lines, raw
+    out, oraw, keep = [], [], kind == "cp"
+    for l, r in zip(lines, raw):
+        if _CP_ACCESS.match(l):
+            continue
+        if kind == "cperr" and _CP_DATED.match(l):
+            keep = bool(_CP_ERROR.match(l))
+        if keep:
+            out.append(l)
+            oraw.append(r)
+    return out, oraw
+
+
+def j620_shown(rel, tag, lead="", kind=""):
+    """The shell form of journal_unprefix (and j620_kind) on one file, for a block's command line."""
+    if kind in ("cp", "cperr"):
+        return "<(sed -nE '/%s(%s)\\[[0-9]+\\]: /{/\\]: [^ ]+ - - \\[/d;s/%s[^ :]+: //p;}' %s%s)" % (
+            J620_PRE, tag, J620_PRE, rel,
+            " | awk '/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] /{e=/^[0-9-]+ [0-9:,.]+ (\\[[^]]*\\] )*ERROR /} e'" if kind == "cperr" else "")
+    return "<(sed -nE '/%s(%s)\\[[0-9]+\\]: %s/s/%s[^ :]+: //p' %s)" % (J620_PRE, tag, lead, J620_PRE, rel)
+
+
+def j620_lines(t, rel, tag, lead="", kind=""):
+    """journal_unprefix of a file's last LOG_READ, kept on the tree: (stripped, raw)."""
+    memo = t.__dict__.setdefault("_j620", {})
+    k = (rel, tag, lead, kind)
+    if k not in memo:
+        text, r = t.read([rel], tail=True, limit=LOG_READ)
+        memo[k] = j620_kind(*(journal_unprefix(text, tag, lead) + (kind,))) if text is not None and r == rel else None
+    return memo[k]
+
+
+def j620_read(t, ctx, key):
+    """The 6.20 source of a Satellite log (J620[key]) on a containerized report: the unit's journal file, the full
+    journal or the tagged lines of var/log/messages, whichever reaches furthest back (on a tie the first of them).
+    A dict: text (prefix taken off), raw, rel (the file read), shown (the command that prints text), note (what was
+    read and how far back it reaches), tried (the files looked at); None when none of them is in the report."""
+    if not ctx.get("containerized"):
+        return None
+    memo = t.__dict__.setdefault("_j620r", {})
+    if key in memo:
+        return memo[key]
+    name, upat, tag, lead = J620[key]
+    kind = J620_KIND.get(key, "")
+    cands = sorted(set(r for u, r in unit_journals(t) if re.search(upat, u))) if upat else []
+    cands += [r for r in (J620_FULL, J620_MSGS) if t.exists(r)]
+    ref = ref_time(ctx)
+    best = None
+    for i, r in enumerate(cands):
+        got = j620_lines(t, r, tag, lead, kind)
+        if got is None:
+            continue
+        first = parse_when(got[1][0][:20], ref) if got[1] else None
+        last = parse_when(got[1][-1][:20], ref) if got[1] else None
+        cur = (bool(got[1]), -(first - datetime.datetime(1970, 1, 1)).total_seconds() if first else -1e18, -i, r, got, first, last)
+        if best is None or cur[:3] > best[:3]:
+            best = cur
+    if best is None:
+        memo[key] = None
+        return None
+    r, (lines, raw), first, last = best[3], best[4], best[5], best[6]
+    label = J620_LABEL.get(key, tag)
+    inner, tznote = "", ""
+    unit = "the %s lines of %s" % (label, r) if r in (J620_MSGS, J620_FULL) else "the journal file of %s" % r.split("_--unit_", 1)[-1].replace("_--unit_", ", ")
+    if lines:
+        # httpd runs on the host, not in a container: the times inside its lines are host time, like the journal's
+        clock = "host time, also inside the lines: httpd runs on the host" if key.startswith("httpd_") else "host time; the times inside the lines are the container's clock, usually UTC"
+        if not key.startswith("httpd_"):    # which clock the lines carry: the first line's own stamp against the journal's time for it
+            mi = re.match(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)", lines[0])
+            wi = parse_when("%s %s" % mi.groups()) if mi else None
+            off = ctx.get("utc_offset")
+            if wi is not None and first is not None:
+                dmin = int(round((wi - first).total_seconds() / 60.0))
+                if abs(dmin) <= 2:
+                    inner, clock = "host", "host time, also inside the lines"
+                elif off is not None and abs(dmin + off) <= 2:
+                    inner = "UTC"
+                    clock = "host time; the times inside the lines are UTC, the container's clock"
+                    tznote = "the times and days this block prints are the lines' own: UTC (host time is %s)" % offset_text(off, ctx.get("tz", ""))
+        reach = "%s lines, %s – %s (%s)" % (
+            fmt_n(len(lines)), first.strftime("%Y-%m-%d %H:%M") if first else "?", last.strftime("%Y-%m-%d %H:%M") if last else "?", clock)
+        gone = "no %s on 6.20" % name
+        if key == "httpd_access":           # the files are there and empty: say that, not that there is none
+            emp = [r for r in t.glob("var/log/httpd/*access*") if t.size(r) == 0]
+            if emp:
+                gone = "the httpd access log files are empty on 6.20 (%s in var/log/httpd, 0 bytes)" % plural(len(emp), "file")
+        note = "%s: read from %s · %s · sos keeps only the newest part of a log: counts are at least these" % (gone, unit, reach)
+    elif kind == "cperr":           # the tag has lines, none of them an ERROR record: say how many lines were looked at
+        allc = [(c, j620_lines(t, c, tag, lead, "cp")) for c in cands]
+        allc = [(c, g) for c, g in allc if g and g[0]]
+        note = "no %s on 6.20: %s" % (name, ("no line at level ERROR among the %s" % ", ".join("%s %s lines of %s" % (fmt_n(len(g[0])), label, c) for c, g in allc))
+                                      if allc else "no %s line in %s" % (label, " or ".join(cands)))
+    else:
+        note = "no %s on 6.20: no %s line in %s" % (name, label, " or ".join(cands))
+    memo[key] = {"text": "\n".join(lines), "raw": "\n".join(raw), "rel": r, "n": len(lines), "first": first, "last": last,
+                 "shown": j620_shown(r, tag, lead, kind), "note": note, "tried": cands, "inner": inner, "tznote": tznote}
+    return memo[key]
+
+
+def sat_read(t, ctx, key, cands, tail=True, limit=None):
+    """t.read(cands), and on a containerized report without that file the 6.20 source (j620_read). (text, rel, j):
+    j is None when the 6.19 file was read, else the j620_read dict (its rel is in rel)."""
+    text, rel = t.read(cands, tail=tail, limit=LOG_READ if limit is None else limit)
+    if text is not None or not ctx.get("containerized"):
+        return text, rel, None
+    j = j620_read(t, ctx, key)
+    return (j["text"], j["rel"], j) if j else (None, None, None)
+
+
+def j620_mark(b, j):
+    """A block made from a 6.20 source: its note says what was read and how far back it reaches; its command gives the
+    same information (≈); its lines are found inside the journal lines (the prefix was taken off)."""
+    if j:
+        b["approx"] = True
+        # the rows carry the lines' own times: when that clock is not the host's, it is said first
+        b["note"] = join_notes(j.get("tznote") if b.get("lines") or b.get("state") == "ok" else "", b["note"], j["note"])
+        for r in b.get("refs") or []:
+            if isinstance(r, dict) and not r.get("line"):
+                r["part"] = True
+    return b
+
+
+def _u620(name):
+    """A unit name as the journal files, systemctl and J620_UNITS write it, made one: no '.service', '@' for sos's '_'."""
+    return re.sub(r"\.service$", "", re.sub(r"_(?=\.service$|$)", "@", name))
+
+
+_J620_ANYTAG = re.compile(J620_PRE + r"(?P<tag>[^\s\[:]+)(?:\[[0-9]+\])?: ", re.M)
+# units a journal file can name that are not long-running Satellite services: shown in the file's rows, not judged by logspan
+_J620_EXTRA = {"foreman-recurring": "foreman-recurring-[a-z]+"}
+
+
+def journal_coverage(t, ctx):
+    """How far back each Satellite unit's lines reach on a containerized report: per unit journal file, in the full
+    journal and in var/log/messages, by the journal's own (host) time; and the journald settings that decide it.
+    Kept on the tree; None when the report is not containerized."""
+    if not ctx.get("containerized"):
+        return None
+    got = getattr(t, "_jcov", None)
+    if got is not None:
+        return got
+    ref = ref_time(ctx)
+    rx = re.compile("%s(?P<tag>%s)\\[[0-9]+\\]: " % (J620_PRE, "|".join("(?:%s)" % tg for _, tg in J620_UNITS)), re.M)
+    tags = [(u, re.compile("^(?:%s)$" % tg)) for u, tg in J620_UNITS]
+    known = dict((_u620(u), u) for u, _ in J620_UNITS)
+
+    def unit_of(tag):
+        return next((u for u, trx in tags if trx.match(tag)), None)
+
+    info = {}                                   # file -> lines in it, journalctl's '-- No entries --', its tags (unit files only)
+
+    def span(rel, unit_file=False):
+        text, r = t.read([rel], tail=True, limit=LOG_READ)
+        if text is None or r != rel:
+            return None
+        seen = {}
+        for m in rx.finditer(text):
+            u = unit_of(m.group("tag"))
+            if u is None:
+                continue
+            s = seen.get(u)
+            if s is None:
+                seen[u] = [m.start(), m.start(), 1]
+            else:
+                s[1] = m.start()
+                s[2] += 1
+        i = info[rel] = {"lines": text.count("\n") + (1 if text and not text.endswith("\n") else 0), "noentries": text.lstrip().startswith("-- No entries --"),
+                         "tags": {}, "extra": {},
+                         "first": next((w for w in (parse_when(l[:20], ref) for l in text[:64 * 1024].splitlines()[:200]) if w), None)}    # how far back the file itself reaches
+        if unit_file:                           # small files: every program that wrote into it, and the units J620_UNITS does not list
+            for m in _J620_ANYTAG.finditer(text):
+                e = i["tags"].setdefault(m.group("tag"), [m.start(), m.start(), 0])
+                e[1] = m.start()
+                e[2] += 1
+            for un, tg in _J620_EXTRA.items():
+                hit = [e for k, e in i["tags"].items() if re.match("^(?:%s)$" % tg, k)]
+                if hit:
+                    i["extra"][un] = (parse_when(text[min(e[0] for e in hit):][:20], ref), parse_when(text[max(e[1] for e in hit):][:20], ref), sum(e[2] for e in hit))
+            if i["noentries"]:
+                i["lines"] = 0
+        return dict((u, (parse_when(text[a:a + 20], ref), parse_when(text[b:b + 20], ref), n)) for u, (a, b, n) in seen.items())
+    files = []
+    for rel in sorted(set(r for u, r in unit_journals(t) if _J620_FILE.match(u))):
+        sp = span(rel, True)
+        if sp is None:
+            continue
+        units = [known.get(_u620(u), u) for u, r in unit_journals(t) if r == rel]
+        files.append((rel, units, sp))
+    full = span(J620_FULL) if t.exists(J620_FULL) else None
+    msgs = span(J620_MSGS) if t.exists(J620_MSGS) else None
+    # unit -> (time, file): the unit's own first line in the source where it is oldest (the check's rule: best source per unit)
+    reach = {}
+    for rel, sp in [(r, s) for r, _, s in files] + [(J620_FULL, full or {}), (J620_MSGS, msgs or {})]:
+        for u, (a, b, n) in sp.items():
+            if a and (u not in reach or a < reach[u][0]):
+                reach[u] = (a, rel)
+    # the Satellite units this host has: named by a journal file, in systemctl status, or with a line somewhere
+    st, strel = unit_status(t)
+    have = set(u for _, us, _ in files for u in us if u in known.values()) | set(reach)
+    for k in (st or {}):
+        b = _u620(re.sub(r"@[^.]*", "@", k))
+        if b in known:
+            have.add(known[b])
+    order = [u for u, _ in J620_UNITS if u in have]
+    sets = []                                   # (setting, value, file): the last file that sets it wins, as journald reads them
+    for rel in ["etc/systemd/journald.conf"] + sorted(t.glob("etc/systemd/journald.conf.d/*.conf")) + sorted(t.glob("usr/lib/systemd/journald.conf.d/*.conf")):
+        tx, _ = t.read([rel])
+        for l in (tx or "").splitlines():
+            m = re.match(r"^\s*(Storage|SystemMaxUse|SystemKeepFree|MaxRetentionSec|RuntimeMaxUse)\s*=\s*(\S*)", l)
+            if m:
+                sets = [x for x in sets if x[0] != m.group(1)] + [(m.group(1), m.group(2), rel)]
+    du, durel = t.read(["sos_commands/logs/journalctl_--disk-usage"])
+    lsv, lsrel = t.read(["sos_commands/logs/ls_-alZRs_.var.log", "sos_commands/logs/ls_-alRh_.var.log", "sos_commands/logs/ls_-alZR_.var.log"], limit=8 * 1024 * 1024)
+    persistent = None if lsv is None else bool(re.search(r"^/?var/log/journal:|\sjournal$", lsv, re.M))
+    # unit -> how far back the Satellite lines of a log that holds the unit's lines reach (the first line of any Satellite
+    # unit in it): a unit that wrote its first line late into a log where other Satellite units go back far was quiet
+    # before, not cut. The log's very first line does not count: a journal cut by size keeps old lines of quiet programs.
+    covered = {}
+    for rel, sp in [(r, s) for r, _, s in files] + [(J620_FULL, full or {}), (J620_MSGS, msgs or {})]:
+        ws = [a for a, _, _ in sp.values() if a]
+        w = min(ws) if ws else None
+        for u in sp:
+            if w and (u not in covered or w < covered[u][0]):
+                covered[u] = (w, rel)
+    t._jcov = {"ref": ref, "files": files, "full": full, "msgs": msgs, "reach": reach, "covered": covered, "sets": sets, "info": info, "units": order,
+               "nolines": [u for u in order if u not in reach], "status": st, "strel": strel,
+               "disk": ((du or "").strip().splitlines() or [""])[-1], "durel": durel if du else None, "persistent": persistent, "lsrel": lsrel}
+    return t._jcov
+
+
+def _ago_short(td):
+    s = max(0, int(td.total_seconds()))
+    return "%dd %02dh" % (s // 86400, s % 86400 // 3600) if s >= 86400 else "%dh %02dm" % (s // 3600, s % 3600 // 60)
+
+
+def coverage_block(t, ctx):
+    """Section 22: the journal coverage block. Three labelled groups of rows, one row per unit in each: the unit's own
+    journal file, the full journal, var/log/messages. A unit without a line in a source is printed with the reason."""
+    cv = journal_coverage(t, ctx)
+    title = "journal coverage: how far back each Satellite unit's lines reach"
+    jconf = " ".join(x for x in ("etc/systemd/journald.conf" if t.exists("etc/systemd/journald.conf") else "",
+                                 "etc/systemd/journald.conf.d/*.conf" if t.glob("etc/systemd/journald.conf.d/*.conf") else "") if x) or "etc/systemd/journald.conf"
+    cmd = ("for f in sos_commands/*/journalctl_--no-pager_--unit_*; do echo \"== $f\"; sed -n '1p;$p' \"$f\"; done; "
+           "grep -sE '^(Storage|SystemMaxUse)=' %s; cat sos_commands/logs/journalctl_--disk-usage 2>/dev/null" % jconf)
+    if cv is None or not (cv["files"] or cv["full"] or cv["msgs"]):
+        return block(title, cmd, missing=["sos_commands/*/journalctl_--no-pager_--unit_*", J620_MSGS])
+    ref = cv["ref"]
+    names = list(cv["units"]) + [u for _, us, _ in cv["files"] for u in us]
+    fmt = "%%-%ds %%-16s %%-16s %%-12s %%s" % max([len("UNIT")] + [len(u) for u in names])
+    head = fmt % ("UNIT", "FIRST LINE", "LAST LINE", "REACHES BACK", "FILE")
+    lines = ["collected %s (host time); a unit's lines reach back to the first of them, the last is the newest" % ref.strftime("%Y-%m-%d %H:%M:%S")]
+    src = []
+
+    def row(u, v, rel):
+        a, b, n = v
+        return (fmt % (u, a.strftime("%Y-%m-%d %H:%M") if a else "?", b.strftime("%Y-%m-%d %H:%M") if b else "?",
+                       _ago_short(ref - a) if a else "?", rel)).rstrip()
+
+    def none(u, rel, why):
+        return fmt % (u, "no line", "-", "-", rel) + " · " + why
+    if cv["files"]:
+        lines += ["the unit's own journal file (sos_commands/<plugin>/journalctl_--no-pager_--unit_<unit>):", head]
+    for rel, units, sp in cv["files"]:
+        src.append(rel)
+        i = cv["info"][rel]
+        for u in units:
+            v = sp.get(u) or i["extra"].get(u)
+            if v:
+                lines.append(row(u, v, rel))
+            elif i["noentries"]:
+                lines.append(none(u, rel, "journalctl: no entries for this unit"))
+            elif i["lines"]:
+                other = sorted(i["tags"].items(), key=lambda kv: (-kv[1][2], kv[0]))
+                lines.append(none(u, rel, "%s, none from the unit itself: %s" % (plural(i["lines"], "line"), ", ".join(k for k, _ in other[:6]) or "no program name on them")))
+            else:
+                lines.append(none(u, rel, "the file is empty"))
+    for rel, sp, label in ((J620_FULL, cv["full"], "the full journal"), (J620_MSGS, cv["msgs"], "the system log rsyslog wrote")):
+        if sp is None:
+            continue
+        src.append(rel)
+        lines += ["%s (%s):" % (label, rel), head]
+        for u in cv["units"]:
+            lines.append(row(u, sp[u], rel) if u in sp else none(u, rel, "0 of %s lines are from this unit" % fmt_n(cv["info"][rel]["lines"])))
+    st = dict((k, (v, r)) for k, v, r in cv["sets"])
+    for k in ("Storage", "SystemMaxUse"):
+        lines.append("%s=%s" % (k, ("%s (%s)" % st[k]) if k in st else "not set: journald's default"))
+        if k in st:
+            src.append(st[k][1])
+    if cv["disk"]:
+        lines.append(cv["disk"])
+        src.append(cv["durel"])
+    return block(title, cmd, lines, sorted(set(src), key=src.index), approx=True,
+                 note="the journal's own times (host time) · sos keeps only the newest part of each journal file and of var/log/messages · "
+                      "three groups of rows: each unit once per source · Satellite units: " + ", ".join(u for u, _ in J620_UNITS))
+
+
+# ---- Satellite 6.20: foremanctl (deploy runs, health, features) and the containers ---------------------------------
+FCTL_LOGS = "var/log/foremanctl/*"
+FCTL_HEALTH = "sos_commands/foremanctl/foremanctl_health"
+FCTL_FEATURES = "sos_commands/foremanctl/foremanctl_features"
+_FCTL_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ p=(\d+) u=(\S+) n=\S+ \| ?(.*)$")
+_FCTL_RECAP = re.compile(r"^(\S+)\s+: ok=(\d+)\s+changed=(\d+)\s+unreachable=(\d+)\s+failed=(\d+)(?:\s+skipped=(\d+))?")
+_FCTL_FAIL = re.compile(r"^(?:fatal|failed): \[")
+FCTL_HEALTH_PLAY = "Run Foreman health checks"
+
+
+def foremanctl_runs(t):
+    """Every foremanctl run in var/log/foremanctl/ (one log per rotation; every foremanctl command logs there), oldest
+    first. A run is the lines of one process (p=PID) in one file. Each: rel, pid, user, start, end (the log's own time,
+    the host's), plays, tasks, recap {ok, changed, unreachable, failed, skipped} or None, fatals [(line number, task,
+    line)], kind: 'deploy' (plays and tasks, not only the health checks), 'health', or 'other' (no play: features, help)."""
+    got = getattr(t, "_fctl_runs", None)
+    if got is not None:
+        return got
+    runs = []
+    for rel in sorted(r for r in t.glob(FCTL_LOGS) if not ARCHIVE.search(r)):
+        try:
+            with open_log(os.path.join(t.root, rel)) as fh:
+                text = fh.read(LOG_READ).decode("utf-8", "replace")
+        except Exception:
+            continue
+        cur, by = None, {}
+        for n, l in enumerate(text.split("\n"), 1):
+            m = _FCTL_LINE.match(l)
+            if m:
+                key = m.group(2)
+                cur = by.get(key)
+                if cur is None:
+                    cur = by[key] = {"rel": rel, "pid": key, "user": m.group(3), "start": m.group(1), "end": m.group(1), "ln": n, "plays": [], "tasks": 0,
+                                     "recap": None, "fatals": [], "first": m.group(4), "raw": l}
+                    runs.append(cur)
+                cur["end"] = m.group(1)
+                msg = m.group(4)
+            elif cur is not None:
+                msg = l
+            else:
+                continue
+            if msg.startswith("PLAY ["):
+                cur["plays"].append(msg[6:].split("]", 1)[0])
+                cur["recap_on"] = False
+            elif msg.startswith("TASK ["):
+                cur["tasks"] += 1
+                cur["task"] = msg[6:].rsplit("]", 1)[0]
+            elif msg.startswith("PLAY RECAP"):
+                cur["recap_on"] = True
+                cur["recap"] = cur["recap"] or {"ok": 0, "changed": 0, "unreachable": 0, "failed": 0, "skipped": 0, "line": ""}
+            elif cur.get("recap_on") and _FCTL_RECAP.match(msg):
+                r = _FCTL_RECAP.match(msg)
+                for k, v in zip(("ok", "changed", "unreachable", "failed", "skipped"), r.groups()[1:]):
+                    cur["recap"][k] += int(v or 0)
+                cur["recap"]["line"] = cur["recap"]["line"] or " ".join(msg.split())
+            elif _FCTL_FAIL.match(msg) and "...ignoring" not in msg:
+                cur["fatals"].append((n, cur.get("task", ""), clean(msg, 300)))
+    for r in runs:
+        r["kind"] = "other" if not r["plays"] else ("health" if all(p == FCTL_HEALTH_PLAY for p in r["plays"]) else ("deploy" if r["tasks"] else "other"))
+    runs.sort(key=lambda r: (r["start"], r["rel"]))
+    t._fctl_runs = runs
+    return runs
+
+
+def deploy_failed(r):
+    """True when a foremanctl run ended with a failed or unreachable host, or logged a fatal task."""
+    return bool(r["fatals"]) or bool(r["recap"] and (r["recap"]["failed"] or r["recap"]["unreachable"]))
+
+
+def deploy_runs_block(t, ctx, title="deploy runs (newest first), with the PLAY RECAP of each", lead=""):
+    runs = foremanctl_runs(t)
+    files = sorted(r for r in t.glob(FCTL_LOGS) if not ARCHIVE.search(r))
+    cmd = "grep -sE 'PLAY \\[|PLAY RECAP|: ok=|^[^|]*\\| (fatal|failed): ' var/log/foremanctl/*.log"
+    if not files:
+        b = block(title, cmd, missing="var/log/foremanctl/*.log")
+        b["note"] = join_notes(lead, b["note"])
+        return b
+    fmt = "%-16s  %-16s  %-7s %5s %5s %7s %6s %11s  %-34s %s"
+    lines = [fmt % ("STARTED", "ENDED", "KIND", "TASKS", "OK", "CHANGED", "FAILED", "UNREACHABLE", "FIRST PLAY", "LOG")]
+    refs = [None]
+    for r in runs[::-1][:ALL_LINES]:
+        rc = r["recap"]
+        lines.append((fmt % (r["start"][:16], r["end"][:16], r["kind"], r["tasks"] or "-", rc["ok"] if rc else "-", rc["changed"] if rc else "-", rc["failed"] if rc else "-",
+                             rc["unreachable"] if rc else "-", clean(r["plays"][0] if r["plays"] else "(no play: %s)" % r["first"].split()[0] if r["first"].split() else "(no play)", 34),
+                             r["rel"].rsplit("/", 1)[-1])).rstrip())
+        refs.append({"rel": r["rel"], "line": r["ln"], "q": ""})
+        if r["plays"] and r["tasks"] and not rc:
+            lines.append("    (no PLAY RECAP: the run did not finish, or the log was cut)")
+            refs.append(None)
+        for n, task, l in r["fatals"][:5]:
+            lines.append("    line %d  TASK [%s]  %s" % (n, task, l))
+            refs.append({"rel": r["rel"], "line": n, "q": ""})
+        if len(r["fatals"]) > 5:
+            lines.append("    and %d more failed tasks" % (len(r["fatals"]) - 5))
+            refs.append(None)
+    nd = sum(1 for r in runs if r["kind"] == "deploy")
+    return block(title, cmd, lines if runs else [], files, approx=True, refs=refs if runs else None,
+                 note=join_notes(lead, "%s in %s: %s, %s, %s" % (plural(len(runs), "foremanctl run"), plural(len(files), "log"), plural(nd, "deploy"),
+                                                           plural(sum(1 for r in runs if r["kind"] == "health"), "health check"),
+                                                           "%d other (features, help: no play)" % sum(1 for r in runs if r["kind"] == "other")),
+                                 "a run = the lines of one process (p=PID) in one log · a deploy = a run with plays and tasks other than '%s' · times are the log's own (host time)" % FCTL_HEALTH_PLAY,
+                                 "%s failed" % plural(sum(1 for r in runs if deploy_failed(r)), "run") if any(deploy_failed(r) for r in runs) else ""),
+                 empty="(no foremanctl run in %s)" % plural(len(files), "log"))
+
+
+def foremanctl_health(t):
+    """sos_commands/foremanctl/foremanctl_health (ansible's own output): {rel, recap (the line), failed, unreachable, ok,
+    fatals [(line number, task, [lines])], roles [(check role, 'ok'|'skipped'|'failed')]}; None when not collected."""
+    text, rel = t.read([FCTL_HEALTH], limit=8 * 1024 * 1024)
+    if text is None:
+        return None
+    out = {"rel": rel, "recap": "", "failed": None, "unreachable": None, "ok": None, "fatals": [], "roles": []}
+    task, roles, order, recap_on, cur = "", {}, [], False, None
+    for n, l in enumerate(text.split("\n"), 1):
+        if l.startswith("TASK ["):
+            task, cur = l[6:].rsplit("]", 1)[0], None
+            continue
+        if l.startswith("PLAY RECAP"):
+            recap_on, cur = True, None
+            continue
+        m = _FCTL_RECAP.match(l) if recap_on else None
+        if m:
+            out["recap"] = out["recap"] or " ".join(l.split())
+            out["ok"] = (out["ok"] or 0) + int(m.group(2))
+            out["unreachable"] = (out["unreachable"] or 0) + int(m.group(4))
+            out["failed"] = (out["failed"] or 0) + int(m.group(5))
+            continue
+        role = task.split(" : ", 1)[0] if " : " in task else ""
+        res = re.match(r"^(ok|changed|skipping|fatal|failed): \[", l)
+        if res:
+            cur = None
+            if role:
+                if role not in roles:
+                    order.append(role)
+                st = {"ok": "ok", "changed": "ok", "skipping": "skipped"}.get(res.group(1), "failed")
+                if "...ignoring" in l:
+                    st = "ok"
+                roles[role] = "failed" if "failed" in (st, roles.get(role)) else ("ok" if "ok" in (st, roles.get(role)) else st)
+            if res.group(1) in ("fatal", "failed") and "...ignoring" not in l:
+                cur = [clean(l, 300)]
+                out["fatals"].append((n, task, cur))
+        elif cur is not None and l.startswith((" ", "\t")) and len(cur) < 14:
+            cur.append(clean(l, 300))
+    out["roles"] = [(r, roles[r]) for r in order]
+    return out
+
+
+def health_block(t, ctx):
+    title = "foremanctl health: the checks that failed"
+    h = foremanctl_health(t)
+    cmd = "grep -E -A8 '^(fatal|failed): ' %s; grep -A2 '^PLAY RECAP' %s" % (FCTL_HEALTH, FCTL_HEALTH)
+    if h is None:
+        return block(title, cmd, missing=FCTL_HEALTH)
+    lines, refs = [], []
+    for n, task, ls in h["fatals"]:
+        lines.append("TASK [%s]" % task)
+        refs.append({"rel": h["rel"], "line": n, "q": ""})
+        for x in ls:
+            lines.append("    " + x)
+            refs.append(None)
+    if not h["fatals"]:
+        lines.append("(no check failed)")
+        refs.append(None)
+    if h["roles"]:
+        lines.append("checks run: " + ", ".join("%s%s" % (r, "" if st == "ok" else " (%s)" % st) for r, st in h["roles"]))
+        refs.append(None)
+    lines.append("PLAY RECAP  " + (h["recap"] or "(none: the output was cut, or the run did not finish)"))
+    refs.append(None)
+    return block(title, cmd, lines, [h["rel"]], approx=True, refs=refs,
+                 note="foremanctl health as sos ran it at collection · a check = one check_* role of the play; its name is before ' : ' in the task names")
+
+
+def _col_slices(header, names):
+    """Where each named column of a podman table starts (columns are padded with spaces; names may hold one)."""
+    pos = [(header.find(n), n) for n in names]
+    pos = sorted((p, n) for p, n in pos if p >= 0)
+    return [(n, p, pos[i + 1][0] if i + 1 < len(pos) else None) for i, (p, n) in enumerate(pos)]
+
+
+PODMAN_HEALTH_BAD = "unhealth" + "y"          # podman's own word for a container whose health check fails (a state it reports, not sosview's wording)
+
+
+def podman_containers(t):
+    """The containers of the report: [{name, id, state, exit, health, restarts, oom, started, image, version, unit, mem,
+    src}] sorted by name, and the files read. From podman ps -a, every containers/podman_inspect_<id> (a file sos's
+    masking left as broken JSON is searched line by line) and podman stats."""
+    got = getattr(t, "_podman_c", None)
+    if got is not None:
+        return got
+    rows, srcs = {}, []
+    ps, psrel = t.read(["sos_commands/podman/podman_ps_-a", "sos_commands/podman/podman_ps"], limit=4 * 1024 * 1024)
+    byid = {}
+    if ps:
+        srcs.append(psrel)
+        pl = ps.splitlines()
+        cols = _col_slices(pl[0], ["CONTAINER ID", "IMAGE", "COMMAND", "CREATED", "STATUS", "PORTS", "NAMES"]) if pl else []
+        for l in pl[1:]:
+            c = dict((n, l[a:b].strip()) for n, a, b in cols)
+            if not c.get("NAMES"):
+                continue
+            stt = c.get("STATUS", "")
+            mx = re.match(r"Exited \((\d+)\)", stt)
+            mh = re.search(r"\((\w*health\w*|starting)\)", stt)
+            d = {"name": c["NAMES"], "id": c.get("CONTAINER ID", ""), "state": "running" if stt.startswith("Up") else ("exited" if mx else stt.split(" ")[0].lower() or "?"),
+                 "exit": int(mx.group(1)) if mx else None, "health": mh.group(1) if mh else "-", "restarts": None, "oom": None, "started": "", "image": c.get("IMAGE", ""),
+                 "version": "", "unit": "", "mem": "", "status": stt}
+            rows[d["name"]] = d
+            byid[d["id"]] = d
+    for rel in sorted(t.glob("sos_commands/podman/containers/podman_inspect_*")):
+        tx, _ = t.read([rel], limit=4 * 1024 * 1024)
+        if not tx:
+            continue
+        cid = rel.rsplit("podman_inspect_", 1)[-1]
+        d = None
+        try:
+            data = json.loads(tx)
+            j = (data[0] if isinstance(data, list) and data else data) or {}
+            stj, cfg = j.get("State") or {}, j.get("Config") or {}
+            name = (j.get("Name") or "").lstrip("/")
+            d = rows.get(name) or byid.get((j.get("Id") or cid)[:12]) or {"name": name or cid[:12], "id": cid[:12], "health": "-", "mem": "", "status": ""}
+            lab = cfg.get("Labels") or {}
+            d.update(state=stj.get("Status") or d.get("state") or "?", exit=stj.get("ExitCode") if (stj.get("Status") or "") not in ("running", "created") else None,
+                     health=((stj.get("Health") or {}).get("Status") or d.get("health") or "-") or "-", restarts=j.get("RestartCount"), oom=stj.get("OOMKilled"),
+                     started=(stj.get("StartedAt") or "")[:19].replace("T", " "), image=j.get("ImageName") or d.get("image") or "",
+                     version=lab.get("satellite-version") or "", unit=lab.get("PODMAN_SYSTEMD_UNIT") or "")
+        except (ValueError, AttributeError, TypeError):
+            d = byid.get(cid[:12]) or {"name": (re.search(r'"Name":\s*"/?([^"]+)"', tx) or [None, cid[:12]])[1], "id": cid[:12], "health": "-", "mem": "", "status": "", "image": ""}
+            f = lambda rx: (re.search(rx, tx) or [None, None])[1]
+            d.update(state=d.get("state") or f(r'"Status":\s*"(\w+)"') or "?", exit=d.get("exit"), restarts=int(f(r'"RestartCount":\s*(\d+)') or 0) if f(r'"RestartCount":\s*(\d+)') else None,
+                     oom={"true": True, "false": False}.get(f(r'"OOMKilled":\s*(true|false)')), started=(f(r'"StartedAt":\s*"([^"]+)"') or "")[:19].replace("T", " "),
+                     image=d.get("image") or f(r'"ImageName":\s*"([^"]+)"') or "", version=f(r'"satellite-version":\s*"([^"]+)"') or "",
+                     unit=f(r'"PODMAN_SYSTEMD_UNIT":\s*"([^"]+)"') or "")
+        d["src"] = rel
+        rows[d["name"]] = d
+        srcs.append(rel)
+    stt, strel = t.read(["sos_commands/podman/podman_stats_--no-stream_--all", "sos_commands/podman/podman_stats_--no-stream"], limit=4 * 1024 * 1024)
+    if stt:
+        sl = stt.splitlines()
+        cols = _col_slices(sl[0], ["ID", "NAME", "CPU %", "MEM USAGE / LIMIT", "MEM %"]) if sl else []
+        hit = False
+        for l in sl[1:]:
+            c = dict((n, l[a:b].strip()) for n, a, b in cols)
+            if c.get("NAME") in rows and c.get("MEM USAGE / LIMIT"):
+                rows[c["NAME"]]["mem"] = c["MEM USAGE / LIMIT"].split("/")[0].strip()
+                hit = True
+        if hit:
+            srcs.append(strel)
+    t._podman_c = ([rows[k] for k in sorted(rows)], srcs)
+    return t._podman_c
+
+
+def quadlet_units(t):
+    """{container name: its etc/containers/systemd/*.container file} and the names of the one-shot ones (a job that
+    runs and ends: Type=oneshot, or a foreman-recurring@ timer job)."""
+    names, oneshot = {}, set()
+    for rel in t.glob("etc/containers/systemd/*.container"):
+        tx, _ = t.read([rel], limit=256 * 1024)
+        base = rel.rsplit("/", 1)[-1][:-len(".container")]
+        m = re.search(r"^\s*ContainerName=(\S+)", tx or "", re.M)
+        name = m.group(1) if m else ("systemd-" + base)
+        if "@" in base and not base.endswith("@"):
+            inst = base.split("@", 1)[1]
+            name = name.replace("%i", inst).replace("%I", inst)
+        names[name] = rel
+        if re.search(r"^\s*Type=oneshot", tx or "", re.M) or base.startswith("foreman-recurring@") or re.search(r"^\s*Notify=False", tx or "", re.M) and "recurring" in base:
+            oneshot.add(name)
+    return names, oneshot
+
+
+def containers_block(t, ctx):
+    title = "containers: state, health, restarts, out-of-memory, started, memory, image and its Satellite version"
+    cmd = "cat sos_commands/podman/podman_ps_-a 2>/dev/null; grep -shE '\"(Name|Status|OOMKilled|RestartCount|StartedAt|ImageName|satellite-version)\":' sos_commands/podman/containers/podman_inspect_*"
+    rows, srcs = podman_containers(t)
+    if not rows:
+        return block(title, cmd, missing=["sos_commands/podman/podman_ps_-a", "sos_commands/podman/containers/podman_inspect_*"])
+    strel = next((s for s in srcs if "/podman_stats" in s), None)
+    if strel:                                   # the MEMORY column is podman stats
+        cmd += "; cat %s" % strel
+    show, shrel = unit_show(t)
+    wn = max([len(r["name"]) for r in rows] + [4])
+    wi = max([len(r["image"].replace("registry.redhat.io/", "")) for r in rows] + [5])
+    fmt = "%-" + str(wn) + "s  %-10s %-9s %8s %-4s %-19s %9s  %-" + str(wi) + "s %s"
+    lines = [(fmt % ("NAME", "STATE", "HEALTH", "RESTARTS", "OOM", "STARTED", "MEMORY", "IMAGE", "VERSION")).rstrip()]
+    refs = [None]
+    for r in rows:
+        nr = _show_int(show.get(r.get("unit") or ""), "NRestarts") if show else None
+        rs = "-" if r.get("restarts") is None and nr is None else "%s%s" % (r.get("restarts") if r.get("restarts") is not None else "?", "/%d" % nr if nr is not None else "")
+        lines.append((fmt % (r["name"], r["state"] + (" %s" % r["exit"] if r.get("exit") is not None and r["state"] != "running" else ""), r.get("health") or "-", rs,
+                             "-" if r.get("oom") is None else ("yes" if r["oom"] else "no"), r.get("started") or "-", r.get("mem") or "-",
+                             r["image"].replace("registry.redhat.io/", ""), r.get("version") or "-")).rstrip())
+        refs.append({"rel": r["src"], "line": 1, "q": ""} if r.get("src") else None)
+    vers = sorted(set(r["version"] for r in rows if r.get("version")), key=_vkey)
+    rpms = t.read(["installed-rpms"], limit=16 * 1024 * 1024)[0] or ""
+    mr = re.search(r"^(satellitectl-\d[\w.-]*?)(?:\.noarch)?\s", rpms, re.M)
+    lines.append("Satellite version on the containers: %s%s" % (", ".join(vers) or "(no satellite-version label)", (" · %s rpm" % mr.group(1)) if mr else ""))
+    refs.append(None)
+    if shrel:
+        srcs = srcs + [shrel]
+    nrun = sum(1 for r in rows if r["state"] == "running")
+    return block(title, cmd, lines, srcs[:1] + sorted(set(srcs[1:])), approx=True, refs=refs,
+                 note=join_notes("%s, %d running" % (plural(len(rows), "container"), nrun),
+                                 "sorted by name · RESTARTS: podman's RestartCount%s · OOM: podman's OOMKilled · STARTED: as podman wrote it (host time) · "
+                                 "MEMORY: podman stats at collection, per container, in podman's own units (its GB and MB are decimal: 1 GB = 1000 MB) (section 09 'main services' shows another figure for the same services: what systemd counts "
+                                 "for the whole unit, MemoryCurrent, in GiB; the two are measured differently and need not agree) · "
+                                 "HEALTH '-': the container has no health check · registry.redhat.io/ left off the image names"
+                                 % (" / systemd's NRestarts for the container's unit" if shrel else "")))
+
+
+def features_block(t, ctx):
+    return cat(t, "foremanctl features", [FCTL_FEATURES])
+
+
+# what foremanctl gave each container as a setting that sizes it (the installer's tuning answers on 6.19)
+TUNE_ENV_620 = r"PUMA|WORKERS|THREADS|MAX_CONNECTIONS|SHARED_BUFFERS|EFFECTIVE_CACHE|WORK_MEM|JAVA_OPTS|Xm[sx]|HEAP|CONCURRENCY|POOL|TIMEOUT|CACHE_SIZE"
+_TUNE_LINE_620 = re.compile(r"^\s*(?:Environment=['\"]?[A-Z0-9_]*(?:%s)[A-Z0-9_]*=|ShmSize=|Memory\w*=|PidsLimit=|Ulimit=|CPU\w*=)" % TUNE_ENV_620)
+
+
+def tuning_620(t):
+    """6.20: the sizing settings in the quadlet files (etc/containers/systemd/*.container and their drop-ins):
+    [(file, line)], and the files that exist. A template (name@.container) is read once, not once per instance link."""
+    files = sorted(set(t.glob("etc/containers/systemd/*.container") + t.glob("etc/containers/systemd/*.container.d/*.conf")))
+    seen, out, read = set(), [], []
+    for rel in sorted(t.glob("sos_containers/foreman/etc/foreman/dynflow/*.yml")):        # the Dynflow workers' concurrency, as the foreman container has it
+        tx, _ = t.read([rel], limit=256 * 1024)
+        read.append(rel)
+        out += [(rel, l.strip()) for l in (tx or "").splitlines() if re.match(r"^\s*:?concurrency:", l)]
+    for rel in files:
+        full = os.path.join(t.root, rel)
+        if os.path.islink(full):
+            continue
+        tx, _ = t.read([rel], limit=256 * 1024)
+        if tx is None:
+            continue
+        read.append(rel)
+        for l in tx.splitlines():
+            if _TUNE_LINE_620.match(l) and (rel, l.strip()) not in seen:
+                seen.add((rel, l.strip()))
+                out.append((rel, l.strip()))
+    return out, read
+
+
+def pg_env_620(t, b, conf, rel):
+    """6.20: the postgresql container writes the POSTGRESQL_* settings of its unit into a file that postgresql.conf
+    includes at its end, so they win over the lines of postgresql.conf. That file is not collected: the block gets the
+    unit's lines, and says which include carries them."""
+    tx, urel = t.read(["etc/containers/systemd/postgresql.container"], limit=256 * 1024)
+    env = [l.strip() for l in (tx or "").splitlines() if re.match(r"^\s*(Environment=['\"]?POSTGRESQL_(?!.*PASSWORD)|ShmSize=)", l)]
+    inc = re.findall(r"^\s*include(?:_if_exists)?\s*=?\s*'([^']+)'", conf or "", re.M)
+    if not env:
+        return b
+    b["lines"] += ["%s: %s" % (urel, l) for l in env]
+    if b.get("refs"):
+        b["refs"] += [None] * len(env)
+    b["src"].append(urel)
+    b["state"], b["approx"] = "ok", True
+    b["cmd"] += "; grep -sE '^(Environment=.?POSTGRESQL_|ShmSize=)' %s | grep -v PASSWORD" % urel
+    b["note"] = join_notes("" if b["note"].startswith("(") else b["note"],
+                           "6.20: the POSTGRESQL_* lines of the container unit are what the server runs with: the container writes them into %s, which %s includes last"
+                           " (the included file is not in the report)" % (inc[-1], rel) if inc else
+                           "6.20: the POSTGRESQL_* lines are the settings foremanctl gave the postgresql container")
+    return b
+
+
+GEMS_620 = ["sos_commands/foreman/podman_exec_foreman_gem_list", "sos_containers/foreman/sos_commands/foreman/gem_list"]
+GEMS_KEEP = r"^(foreman[A-Za-z0-9_-]*|katello|dynflow|hammer[A-Za-z0-9_-]*|smart_proxy[A-Za-z0-9_-]*|pulp[a-z_]*_client|rails|puma|sidekiq|fog-[a-z-]+|ldap_fluff|safemode|rubyipmi|openscap[a-z_-]*) \("
+
+
+def gems_block_620(t):
+    """Section 05 on 6.20: Foreman, Katello and their plugins are not rpm packages on the host; their versions are the
+    gems inside the foreman container, which sos lists."""
+    title = "Satellite components inside the foreman container: gem versions (6.20)"
+    tx, rel = t.read(GEMS_620, limit=4 * 1024 * 1024)
+    if tx is None:
+        return block(title, "grep -E '%s' %s" % (GEMS_KEEP, GEMS_620[0]), missing=GEMS_620)
+    rx = re.compile(GEMS_KEEP)
+    keep = [l for l in tx.splitlines() if rx.match(l)]
+    return block(title, "grep -E '%s' %s" % (GEMS_KEEP, rel), keep, [rel],
+                 note="6.20: Foreman, Katello and the plugins are in the container image, not in installed-rpms · %s of %s in the list kept (Foreman's plugins, Katello, "
+                      "Dynflow, the Pulp clients, Rails, Puma, Sidekiq) · Pulp's own versions are in section 15, 'Pulp status as collected'"
+                      % (plural(len(keep), "gem"), fmt_n(len([l for l in tx.splitlines() if l.strip()]))),
+                 empty="(none of these gems in %s)" % rel)
+
+
+def tuning_blocks_620(t, ctx):
+    """Section 18 on 6.20, in place of the two installer blocks: the flavor and parameters foremanctl keeps, and the
+    sizing settings it wrote into the container units."""
+    out = []
+    ptx, prel = t.read(["var/lib/foremanctl/parameters.yaml"], limit=1024 * 1024)
+    plines = [l for l in (ptx or "").splitlines() if l.strip() and not re.search(r"password|secret|token", l, re.I)]
+    out.append(block("installer tuning profile", "grep -viE 'password|secret|token' var/lib/foremanctl/parameters.yaml", plines, [prel] if prel else [], approx=True,
+                     note="not on 6.20: there is no installer scenario and no tuning profile (etc/foreman-installer is gone) · the nearest file: foremanctl's own parameters "
+                          "(the flavor and what it was deployed with; password lines left out) · the sizes are in the next block",
+                     empty="(not on 6.20: no installer scenario; var/lib/foremanctl/parameters.yaml is not in this report)"))
+    rows, read = tuning_620(t)
+    by, order = {}, []                           # one row per setting: the foreman image's units all carry the same Puma lines
+    for r, l in rows:
+        if l not in by:
+            order.append(l)
+        by.setdefault(l, []).append(r.rsplit("/", 1)[-1])
+    first = lambda fs: sorted(fs, key=lambda f: (f != "foreman.container", "@" in f, f))[0]
+    cells = [(first(by[l]) + ((" and %d more" % (len(by[l]) - 1)) if len(by[l]) > 1 else ""), l) for l in order]
+    w = max([len(c) for c, _ in cells] + [4])
+    out.append(block("installer answers: workers, puma, connections, memory",
+                     "grep -sE '^(Environment=.?[A-Z0-9_]*(%s)|ShmSize=|Memory|PidsLimit=|Ulimit=|CPU)' etc/containers/systemd/*.container etc/containers/systemd/*.container.d/*.conf; "
+                     "grep -s concurrency: sos_containers/foreman/etc/foreman/dynflow/*.yml" % TUNE_ENV_620,
+                     ["%-*s  %s" % (w, c, l) for c, l in cells], sorted(set(r for r, _ in rows)) or read[:6], approx=True,
+                     note="not on 6.20: there are no installer answers · foremanctl writes the sizes into the container units instead: the lines of "
+                          "etc/containers/systemd/*.container (%s read) that set workers, threads, connections or memory" % plural(len(read), "file"),
+                     empty="(not on 6.20: no installer answers; %s)" % ("no sizing line in %s" % plural(len(read), "container unit file") if read else "etc/containers/systemd/*.container is not in this report")))
+    return out
+
+
+def configured_vs_running_620(t):
+    """6.20: what foremanctl configured (the container units) next to what ps shows running at collection."""
+    rows, read = tuning_620(t)
+    env = {}
+    for rel, l in rows:
+        m = re.match(r"^Environment=['\"]?([A-Z0-9_]+)=(.*?)['\"]?$", l)
+        if m:
+            env.setdefault(m.group(1), (m.group(2), rel))
+    pg, prel = t.read(PG_CONF + PG_CONF_620)
+    ps, psrel, _ = _ps_rows(t)
+    title = "configured vs running (configuration files, and processes in ps)"
+    if not read and prel is None and psrel is None:
+        return block(title, "grep -E 'PUMA|WORKERS|MAX_CONNECTIONS' etc/containers/systemd/*.container", missing=["etc/containers/systemd/*.container", PG_CONF_620[0], PS[0]])
+
+    def count(rx):
+        return sum(1 for c in (ps or []) if re.search(rx, c[10])) if ps is not None else None
+    nwork = len([n for n in t.glob("etc/containers/systemd/pulp-worker@*.container") if not n.endswith("@.container")])
+    nsk = len([n for n in t.glob("etc/containers/systemd/dynflow-sidekiq@*.container") if not n.endswith("@.container")])
+    out = []
+    for label, conf, rx_ps in (("Puma (Foreman) workers", env.get("FOREMAN_PUMA_WORKERS", (None,))[0], r"puma: cluster worker"),
+                               ("Puma threads (max)", env.get("FOREMAN_PUMA_THREADS_MAX", (None,))[0], None),
+                               ("Pulp workers", ("%d pulp-worker@N units" % nwork) if nwork else None, r"pulpcore-worker"),
+                               ("Pulp API (gunicorn) workers", env.get("PULP_API_WORKERS", (None,))[0], r"pulpcore-api"),
+                               ("Pulp content workers", env.get("PULP_CONTENT_WORKERS", (None,))[0], r"pulpcore-content"),
+                               ("Dynflow (sidekiq) processes", ("%d dynflow-sidekiq@ units" % nsk) if nsk else None, r"^sidekiq ")):       # not conmon, whose arguments name the container
+        r = count(rx_ps) if rx_ps else None
+        out.append((label, conf if conf is not None else "(not set in the container units)", "%d processes" % r if r is not None else ""))
+    mc = re.search(r"^\s*max_connections\s*=\s*(\d+)", pg or "", re.M)
+    if "POSTGRESQL_MAX_CONNECTIONS" in env:     # the container writes its unit's POSTGRESQL_* settings into a file postgresql.conf includes last
+        pgconf = "POSTGRESQL_MAX_CONNECTIONS=%s" % env["POSTGRESQL_MAX_CONNECTIONS"][0] + ((" (postgresql.conf: %s)" % mc.group(1)) if mc else "")
+    else:
+        pgconf = ("max_connections = %s" % mc.group(1)) if mc else "(default)"
+    out.append(("PostgreSQL connections", pgconf, pg_running(ps)))
+    cw = max([len(c[1]) for c in out] + [28])
+    out = [("%-34s %-*s %s" % (a, cw, b, c)).rstrip() for a, b, c in [("", "configured", "running at collection")] + out]
+    srcs = sorted(set(v[1] for k, v in env.items() if k in ("FOREMAN_PUMA_WORKERS", "FOREMAN_PUMA_THREADS_MAX", "PULP_API_WORKERS", "PULP_CONTENT_WORKERS", "POSTGRESQL_MAX_CONNECTIONS"))) + [x for x in (prel, psrel) if x]
+    cmd = "grep -sE 'PUMA_WORKERS|PUMA_THREADS_MAX|PULP_API_WORKERS|PULP_CONTENT_WORKERS|MAX_CONNECTIONS' etc/containers/systemd/*.container; ls etc/containers/systemd/ 2>/dev/null | grep -cE '^pulp-worker@.+\\.container'"
+    if psrel:
+        cmd += "; grep -oE 'puma: cluster worker|pulpcore-(worker|api|content)|[0-9] sidekiq [0-9]' %s | sort | uniq -c; grep -cE '%s' %s" % (psrel, PG_CLIENT_CMD, psrel)
+    return block(title, cmd, out, srcs, approx=True,
+                 note="6.20: configured = what foremanctl wrote into the container units (etc/containers/systemd/) and postgresql.conf; there is no tuning profile · "
+                      "ps is a single moment: processes counted at collection · a gunicorn service counts its master process too · " + PG_RUNNING_NOTE)
+
+
+# a client connection's process title: 'postgres: user database host(port) state' (or [local]); the server's own processes
+# (logger, checkpointer, writers, launchers) have one word or a role name there and hold no connection
+PG_CLIENT = re.compile(r"^postgres: \S+ \S+ (?:\S+\(\d+\)|\[local\])")
+PG_CLIENT_CMD = r"postgres: [^ ]+ [^ ]+ ([^ ]+\([0-9]+\)|\[local\])"
+PG_RUNNING_NOTE = "PostgreSQL: only client connections count against max_connections; the server's own processes (logger, checkpointer, writers, launchers) are named apart"
+
+
+def pg_running(ps):
+    """'78 client connections (+ 7 server processes)' from the ps rows; '' without ps."""
+    if ps is None:
+        return ""
+    allp = [c for c in ps if c[10].startswith("postgres: ")]
+    cl = sum(1 for c in allp if PG_CLIENT.match(c[10]))
+    return "%s%s" % (plural(cl, "client connection"), (" (+ %s)" % plural(len(allp) - cl, "server process", "server processes")) if len(allp) > cl else "")
+
+
+def recurring_timers_block(t, ctx):
+    """Section 19 on 6.20: Foreman's own cron jobs (etc/cron.d/foreman on 6.19) are systemd timers."""
+    title = "Foreman recurring jobs: the foreman-recurring@ timers (6.20)"
+    tx, rel = t.read(["sos_commands/systemd/systemctl_list-timers_--all", "sos_commands/systemd/systemctl_list-timers"], limit=4 * 1024 * 1024)
+    if tx is None:
+        return block(title, "grep -E 'NEXT|foreman-recurring' sos_commands/systemd/systemctl_list-timers_--all", missing="sos_commands/systemd/systemctl_list-timers_--all")
+    ls = tx.splitlines()
+    lines = [l for i, l in enumerate(ls) if (i == 0 and "NEXT" in l) or "foreman-recurring" in l]
+    return block(title, "grep -E 'NEXT|foreman-recurring' %s" % rel, lines if any("foreman-recurring" in l for l in lines) else [], [rel],
+                 note="6.20 has no etc/cron.d/foreman: Foreman's hourly, daily, weekly and monthly jobs are the units foreman-recurring@<name>, started by these timers · "
+                      "their output is in section 13, 'last 20 lines of foreman cron.log'",
+                 empty="(no foreman-recurring timer in %s)" % rel)
+
+
+# Satellite 6.20: the blocks that stand for a 6.19 file are read from the journal or from foremanctl's files. A block's
+# title is its identifier (the checks' see=, SUM_RULES, the timeline, tests), so it stays; what the page and the text
+# report print on a containerized report is b["shown"]: (the title starts with, shown instead of that start).
+TITLES_620 = [
+    ("production.log error lines per day", "Foreman log (journal) error lines per day"),
+    ("production.log errors", "Foreman log (journal) errors"),
+    ("last 20 lines of foreman cron.log", "last 20 lines of the foreman-recurring jobs (journal)"),
+    ("smart proxy (proxy.log) ERROR / WARNING lines", "smart proxy log (journal) ERROR / WARNING lines"),
+    ("candlepin.log: ERROR lines by message", "Candlepin log (journal): ERROR lines by message"),
+    ("candlepin.log: 'Updated' lines", "Candlepin log (journal): 'Updated' lines"),
+    ("error.log: ERROR lines by message", "Candlepin ERROR records (journal): by message"),
+    ("last 30 lines of Candlepin error.log", "last 30 lines of the Candlepin ERROR records (journal)"),
+    ("satellite-installer runs", "foremanctl runs (6.20 has no satellite-installer)"),
+    ("custom-hiera.yaml", "foremanctl parameters (6.20 has no custom-hiera.yaml)"),
+    ("installer tuning profile", "foremanctl parameters: flavor (6.20 has no installer tuning profile)"),
+    ("installer answers: workers, puma, connections, memory", "container unit sizes: workers, puma, connections, memory (6.20 has no installer answers)"),
+    ("Tomcat / Java heap: JAVA_OPTS in tomcat.conf, and -Xms / -Xmx of the running process", "Candlepin's Java heap: -Xms / -Xmx of the running process"),
+    ("recent changes: packages, installer, satellite-maintain, boots", "recent changes: packages, foremanctl runs, boots"),
+]
+SUMS_620 = [("production.log: ", "Foreman log (journal): "), ("proxy.log", "smart proxy log (journal)"), ("candlepin error.log: ", "Candlepin ERROR records (journal): ")]
+LANES_620 = {"production.log error lines": "Foreman log error lines (journal)", "production.log FATAL lines": "Foreman log FATAL lines (journal)",
+             "proxy.log ERROR lines": "smart proxy ERROR lines (journal)", "candlepin.log ERROR lines": "Candlepin ERROR lines (journal)"}
+SECTION_TITLES_620 = {"installer": "Deploy & upgrades"}
+
+
+PROXY_SETTINGS = ["etc/foreman-proxy/settings.yml", "sos_containers/foreman-proxy/etc/foreman-proxy/settings.yml"]
+
+
+def proxy_port(t):
+    """The port the smart proxy listens on (:https_port: in its settings.yml; 9090 unless set: Satellite 6.20 sets 8443)."""
+    got = getattr(t, "_proxy_port", None)
+    if got is None:
+        tx, _ = t.read(PROXY_SETTINGS, limit=256 * 1024)
+        m = re.search(r"^\s*:https_port:\s*(\d+)", tx or "", re.M)
+        got = t._proxy_port = int(m.group(1)) if m else 9090
+    return got
+
+
+# Satellite 6.20: the form on the live host of the commands the Learn cards give for 6.19. Written from the layout of a
+# 6.20 report (unit names, container names, journal tags, the foremanctl files); the page says they were not run on a
+# live system. (pattern, replacement); the first that matches a command is applied.
+
+
+def shown_title(b):
+    """What is printed as a block's title: its 6.20 wording on a containerized report, else the title."""
+    return b.get("shown") or b["title"]
+
+
+def titles_620(secs, port=9090):
+    """On a containerized report: the printed title of the blocks and sections named for a 6.19 file, and the 6.19
+    name kept in the block's note. The identifiers (b["title"], the section id) do not change. port: the smart proxy's
+    port as its settings give it; a title that names 9090 shows that port."""
+    for s in secs:
+        for b in s.get("blocks", []):
+            if port != 9090 and "(9090)" in b["title"]:
+                b["shown"] = b["title"].replace("(9090)", "(%d on this host; 9090 on 6.19 and earlier)" % port)
+    for s in secs:
+        if s.get("id") in SECTION_TITLES_620 and not s.get("na"):
+            s["title"] = SECTION_TITLES_620[s["id"]]
+        for b in s.get("blocks", []):
+            for old, new in TITLES_620:
+                if b["title"].startswith(old):
+                    b["shown"] = new + b["title"][len(old):]
+                    was = "6.19 and earlier: '%s'" % old
+                    if b.get("state") == "ok" or b.get("note"):
+                        b["note"] = join_notes(b.get("note") or "", was)
+                    break
+            if b.get("sum"):
+                for old, new in SUMS_620:
+                    if b["sum"].startswith(old):
+                        b["sum"] = new + b["sum"][len(old):]
+                        break
+    return secs
+
+
+def s22_containers(t, ctx):
+    """Section 22, Containers & deploy: only on a containerized report (Satellite 6.20 and later)."""
+    return [containers_block(t, ctx), features_block(t, ctx), health_block(t, ctx), deploy_runs_block(t, ctx), coverage_block(t, ctx)]
+
+
+def installer_cands(t, ctx):
+    """The installer logs, the one to read first in front: the log whose last run started last; when no log has a run,
+    the log of this host's role (capsule.log on a Capsule). A Capsule can keep a satellite.log from before it was a
+    Capsule, and the first file that exists is then the wrong one. Same choice as the installer check."""
+    got = getattr(t, "_inst_cands", None)
+    if got is not None:
+        return got
+    ref = ref_time(ctx or {})
+    own = INSTALLER[1] if (ctx or {}).get("role") == "capsule" else INSTALLER[0]
+    scored = []
+    for i, c in enumerate(INSTALLER):
+        if not t.exists(c):
+            continue
+        text, _ = t.read([c], tail=True, limit=LOG_READ)
+        p = (text or "").rfind("Running installer with")
+        when = None
+        if p >= 0:
+            when = parse_when(text[text.rfind("\n", 0, p) + 1:p][:100], ref) or datetime.datetime.min
+        scored.append((when is not None, when or datetime.datetime.min, c == own, -i, c))
+    order = [x[-1] for x in sorted(scored, reverse=True)]
+    t._inst_cands = order + [c for c in ([own] + INSTALLER) if c not in order]
+    return t._inst_cands
+
+
+INST_MIN, INST_MAX = 12, 40
+
+
+def installer_files(t, ctx, limit=None):
+    """The installer logs the checks read, newest first: the current satellite.log / capsule.log and the dated copies the
+    installer keeps beside them (satellite.20261020-133727.log). A run of the installer is one log, so the copies hold the
+    earlier runs. Read: every log of the last 30 days, at least the newest 12, at most 40 (installer_read_note says so)."""
+    got = getattr(t, "_inst_files", None)
+    if got is not None:
+        return got[:limit] if limit else got[:t._inst_read]
+    out = []
+    for c in INSTALLER:
+        stem = c.rsplit("/", 1)[-1].split(".", 1)[0]
+        cur = [c] if t.exists(c) else []
+        olds = [f for f in t.glob("var/log/foreman-installer/%s.*" % stem) if f != c and re.search(r"\.\d{8}-\d{6}\.log", f)]
+        out += [(f, re.search(r"\.(\d{8}-\d{6})\.", f).group(1)) for f in olds] + [(f, "99999999-999999") for f in cur]
+    out.sort(key=lambda x: x[1], reverse=True)
+    t._inst_files = [f for f, _ in out]
+    since = (ref_time(ctx or {}) - datetime.timedelta(days=30)).strftime("%Y%m%d-%H%M%S")
+    recent = sum(1 for _, d in out if d >= since)
+    t._inst_read = min(max(recent, INST_MIN), INST_MAX)
+    return t._inst_files[:limit] if limit else t._inst_files[:t._inst_read]
+
+
+def installer_read_note(t, ctx):
+    """'the 12 newest of 71 installer logs' / 'all 8 installer logs': what the installer check, 'how the runs ended' and the
+    timeline read, worded the same in each."""
+    files = installer_files(t, ctx)
+    total = len(getattr(t, "_inst_files", files))
+    if total <= len(files):
+        return "all %s" % plural(total, "installer log")
+    return "the %d newest of %d installer logs (every log of the last 30 days, at least %d; older ones not read)" % (len(files), total, INST_MIN)
+
+
+def installer_others(t, ctx):
+    """'other installer logs here: satellite.log' when this report has more than one, else ''."""
+    present = [c for c in installer_cands(t, ctx) if t.exists(c)]
+    return ("other installer log%s here: %s" % ("s" if len(present) > 2 else "", ", ".join(c.rsplit("/", 1)[-1] for c in present[1:]))) if len(present) > 1 else ""
+
+
+def covers(t, rel, text, ctx):
+    """Where a count comes from: 'messages, Oct 30 10:00 → Nov 02 14:22', and ' · sos kept only its end' when sos or
+    sosview did not keep all of the file. '' without a file."""
+    if not rel:
+        return ""
+    a, b = _edge_times(text or "", ref_time(ctx or {}))
+    out = rel.rsplit("/", 1)[-1]
+    if a and b:
+        out += ", " + when_span(a, b)
+    if t.tailed(rel) or t.cut(rel):
+        out += " · sos kept only its end" if t.tailed(rel) else " · only its end was read"
+    return out
+
+
+OOM_RX = re.compile(r"Out of memory|oom-kill:|Killed process [0-9]+")
+OOM_LITS = ("Out of memory", "oom-kill:", "Killed process ")
+
+
+def kernel_edges(texts, ref):
+    """(first, last) time of the kernel's own lines (' kernel: ') in a system log given as texts, oldest first. The journal
+    file sos collects merges several journals that were cut at different times, so its first line (often a user session's)
+    is not where its kernel lines start."""
+    first = last = None
+    for tx in texts:
+        i = tx.find(" kernel: ")
+        if i >= 0:
+            first = parse_when(tx[tx.rfind("\n", 0, i) + 1:][:60], ref)
+            if first:
+                break
+    for tx in reversed(texts):
+        i = tx.rfind(" kernel: ")
+        if i >= 0:
+            last = parse_when(tx[tx.rfind("\n", 0, i) + 1:][:60], ref)
+            if last:
+                break
+    return first, last
+
+
+DMESG_RAW = ["sos_commands/kernel/dmesg", "dmesg"]
+
+
+def dmesg_kills(t, ctx):
+    """The kernel ring buffer (dmesg, times in seconds since boot): {'rel', 'kills': [(time or None, line)], 'start': the
+    time of its first line (None without a boot time), 'whole': its first line is from the start of the boot, 'lines'};
+    None when the file is not in the report or has no time stamps."""
+    text, rel = t.read(DMESG_RAW, limit=16 * 1024 * 1024)
+    if text is None:
+        return None
+    rows = text.splitlines()
+    first = next((m for m in (re.match(r"^\[\s*(\d+\.\d+)\]", l) for l in rows[:50]) if m), None)
+    if first is None:
+        return None
+    bt = boot_time(t, ctx or {})[0]
+    s0 = float(first.group(1))
+    kills = []
+    if "Killed process " in text or "Out of memory" in text:
+        for l in rows:
+            if _KILL.search(l):
+                m = re.match(r"^\[\s*(\d+\.\d+)\]", l)
+                kills.append(((bt + datetime.timedelta(seconds=float(m.group(1)))) if bt and m else None, l.rstrip()))
+    return {"rel": rel, "kills": kills, "start": (bt + datetime.timedelta(seconds=s0)) if bt else None, "whole": s0 < 60, "lines": len(rows)}
+
+
+def oom_source(t, ctx, days=None):
+    """Out-of-memory lines from var/log/messages (with its rotated copies) or the journal, whichever holds the kernel's
+    lines further back: either can be cut or rotated earlier than the other. (lines oldest first, srcs, covers text, which,
+    other) or None. What every source covers, with the kernel ring buffer, is kept for oom_info()."""
+    memo = getattr(t, "_oom_src", None)
+    if memo is not None and memo[0] == days:
+        return memo[1]
+    ref = ref_time(ctx or {})
+    since = ref - datetime.timedelta(days=days) if days else None
+    got = []
+    mchunks, _, mcov = read_log_family(t, ["var/log/messages"], ctx, pattern="var/log/messages*", since=since)
+    if mchunks:
+        starts = [w for _, ct in mchunks for w in _edge_times(ct, ref)[:1] if w]
+        last = [w for _, ct in mchunks[:1] for w in _edge_times(ct, ref)[1:] if w]
+        cov = "var/log/messages" + (" (%d files)" % len(mchunks) if len(mchunks) > 1 else "") + (", " + when_span(min(starts), max(last or starts)) if starts else "")
+        if any(t.tailed(r) for r, _ in mchunks):
+            cov += " · sos kept only its end"
+        got.append((min(starts) if starts else None, family_lines(mchunks, OOM_RX, OOM_LITS), [r for r, _ in mchunks], cov, "messages", "var/log/messages starts"))
+    jt, jrel = t.read(JOURNAL[:1], tail=True, limit=LOG_READ, largest=True)
+    if jt is not None and jrel not in [r for x in got for r in x[2]]:
+        js = _edge_times(jt, ref)[0]
+        ka, kb = kernel_edges([jt], ref)
+        # a kill is a kernel line: the journal covers what its kernel lines cover, not what its first line (of any program) says
+        cov = "the journal (%s), %s" % (jrel.rsplit("/", 1)[-1], ("kernel lines " + when_span(ka, kb)) if ka and kb else "no kernel line")
+        if ka and js and (ka - js).total_seconds() > 3600:
+            cov += " (its first line, %s, is not the kernel's)" % js.strftime("%b %d %H:%M")
+        if t.tailed(jrel) or t.cut(jrel):
+            cov += " · sos kept only its end" if t.tailed(jrel) else " · only its end was read"
+        got.append((ka, (rx_lines(jt, OOM_RX) if any(x in jt for x in OOM_LITS) else []), [jrel], cov, "journal", "the journal's kernel lines start"))
+    if not got:
+        res = None
+    else:
+        order = sorted(got, key=lambda x: (x[0] is None, x[0] or datetime.datetime.max, -len(x[1])))
+        pick = order[0]
+        other = ""
+        if len(order) > 1:
+            o = order[1]
+            n = sum(1 for l in o[1] if _KILL.search(l))
+            other = ("%s %s and %s %s" % (o[5], o[0].strftime("%b %d %H:%M"), "has" if o[4] == "messages" else "have", plural(n, "kill"))) if o[0] else \
+                ("the journal has no kernel line" if o[4] == "journal" else "var/log/messages has no time on its lines and %s" % plural(n, "kill"))
+        res = (pick[1], pick[2], pick[3], pick[4], other)
+        t._oom_info = {"reads": [{"start": x[0], "kills": sum(1 for l in x[1] if _KILL.search(l)), "src": x[2], "cov": x[3], "which": x[4]} for x in order],
+                       "dmesg": dmesg_kills(t, ctx)}
+    t._oom_src = (days, res)
+    return res
+
+
+def oom_info(t, ctx):
+    """What the out-of-memory count was read from, for the block's note and the check: every source with what its kernel
+    lines cover and its kills, the kernel ring buffer, where the coverage starts, and one line of text.
+    None when no system log is in the report."""
+    if oom_source(t, ctx) is None:
+        return None
+    info = dict(getattr(t, "_oom_info", None) or {"reads": [], "dmesg": None})
+    ref = ref_time(ctx or {})
+    bits = []
+    for i, r in enumerate(info["reads"]):
+        bits.append("%s%s in %s" % (fmt_n(r["kills"]), " kills" if i == 0 and r["kills"] != 1 else " kill" if i == 0 else "", r["cov"]))
+    d = info["dmesg"]
+    starts = [r["start"] for r in info["reads"] if r["start"]]
+    srcs = [x for r in info["reads"] for x in r["src"]]
+    if d:
+        bits.append("%s in dmesg (%s%s)" % (fmt_n(len(d["kills"])), "the kernel's own buffer, whole since the boot" if d["whole"] else "the kernel's own buffer, its start overwritten",
+                                             (" " if d["whole"] else ": it starts ") + d["start"].strftime("%b %d %H:%M") if d["start"] else ""))
+        if d["start"]:
+            starts.append(d["start"])
+        srcs.append(d["rel"])
+    info["text"] = " · ".join(bits)
+    info["start"] = min(starts) if starts else None
+    info["srcs"] = srcs
+    info["ref"] = ref
+    return info
+
+
+_KILL = re.compile(r"Out of memory: Killed process|Killed process \d+ \(")
+
+
+def rx_lines(text, rx):
+    """The whole lines of text that rx matches somewhere in, in order: one regex pass over the text instead of a test per
+    line, which matters for big logs where few lines match."""
+    out, last = [], -1
+    for m in rx.finditer(text):
+        a = text.rfind("\n", 0, m.start()) + 1
+        if a <= last:
+            continue
+        e = text.find("\n", m.end())
+        e = len(text) if e < 0 else e
+        out.append(text[a:e].rstrip("\r"))
+        last = e
+    return out
+
+
+def family_lines(chunks, pick, lits=None):
+    """Lines of a family that pick() accepts, oldest first, with the file name in front of lines from rotated copies.
+    pick is a compiled regex (fast path, one pass per file) or a function of the line; lits, when given, are plain strings
+    one of which every match contains, so files holding none of them are skipped without running the regex."""
+    out = []
+    for i, (r, text) in enumerate(reversed(chunks)):
+        cur = i == len(chunks) - 1
+        name = r.rsplit("/", 1)[-1]
+        if lits and not any(x in text for x in lits):
+            continue
+        ls = rx_lines(text, pick) if hasattr(pick, "finditer") else [l for l in text.splitlines() if pick(l)]
+        out += ls if cur else ["%s: %s" % (name, l) for l in ls]
+    return out
 
 
 def grep_context(lines, pred, before=0, after=0):
@@ -1836,7 +3598,7 @@ def fold_file_lines(pairs, look=3):
     """(file, line) pairs from one or more logs, newest first by the time on each line, with the repeats of a message on
     one line. A line joins one of the last `look` runs when its text from the level word on is the same once ids and
     numbers are set aside, so two or three messages that take turns still fold, also across files. Returns runs
-    [newest time, oldest time, count, file of the newest line, text, newest line]."""
+    [newest time, oldest time, count, file of the newest line, text, newest line, every file of the run]."""
     rows = []
     for i, (rel, l) in enumerate(pairs):
         m = _FULL_TIME.search(l[:80])
@@ -1854,9 +3616,11 @@ def fold_file_lines(pairs, look=3):
         for back in range(1, min(look, len(runs)) + 1):
             if keys[-back] == k:
                 runs[-back][1], runs[-back][2] = when[:16], runs[-back][2] + 1
+                if rel not in runs[-back][6]:
+                    runs[-back][6].append(rel)
                 break
         else:
-            runs.append([when[:16], when[:16], 1, rel, text, l])
+            runs.append([when[:16], when[:16], 1, rel, text, l, [rel]])
             keys.append(k)
     return runs
 
@@ -1869,13 +3633,20 @@ def folded_lines_block(t, ctx, title, pairs, grep_cmd, src, many, learn, note, e
         lines = [((rel + ":") if many else "") + l for rel, l in [(r[3], r[5]) for r in runs]]
         return block(title + " (newest first)", grep_cmd + " | sort -r" if many else grep_cmd + " | tac", lines[:ALL_LINES], src, learn=learn,
                      approx=many, note=join_notes(note, upto(lines)[1]), empty=empty)
-    lines = ["%-16s %6s  %-22s %s%s" % (a or "(no time)", "×%s" % fmt_n(n), ("since %s" % b) if n > 1 and b != a else "", (rel.rsplit("/", 1)[-1] + "  ") if many else "", txt)
-             for a, b, n, rel, txt, _ in runs]
+    since = any(n > 1 and b != a for a, b, n, _, _, _, _ in runs) or not ctx.get("containerized")       # 6.20: no empty 'since' column when no run has one
+    lines = [("%-16s %6s  %-22s %s%s" if since else "%-16s %6s  %.0s%s%s") % (a or "(no time)", "×%s" % fmt_n(n), ("since %s" % b) if n > 1 and b != a else "", (run_files(fs) + "  ") if many else "", txt)
+             for a, b, n, rel, txt, _, fs in runs]
     return block(title + " (newest first, repeats of a line on one line)",
                  grep_cmd + " | sort -r | sed -E 's/^([0-9-]+ [0-9:]{5})\\S* .*((ERROR|FATAL|PANIC|DETAIL|LOG):.*)/\\1 \\2/' | uniq -c -f2",
                  lines[:ALL_LINES], src, learn=learn, approx=True,
                  note=join_notes("%s on %s" % (plural(len(pairs), "line"), plural(len(runs), "line")), note, upto(runs)[1]), empty=empty,
-                 refs=[{"rel": rel, "raw": raw, "q": ""} for _, _, _, rel, _, raw in runs[:ALL_LINES]])
+                 refs=[{"rel": rel, "raw": raw, "q": ""} for _, _, _, rel, _, raw, _ in runs[:ALL_LINES]])
+
+
+def run_files(fs):
+    """The files a folded run's count comes from, by name: one or two named, more as a count (E4)."""
+    names = [f.rsplit("/", 1)[-1] for f in fs]
+    return ", ".join(names) if len(names) <= 2 else "%s + %d more files" % (names[0], len(names) - 1)
 
 
 def repeat_lines(runs):
@@ -1886,12 +3657,57 @@ def join_notes(*parts):
     return " · ".join(p for p in parts if p)
 
 
+def nlines(text):
+    """How many lines a text has (a last line without a newline counts)."""
+    return (text.count("\n") + (0 if text.endswith("\n") else 1)) if text else 0
+
+
+def read_note(t, rel, text, ctx, zero=None):
+    """What an empty block read, in one form for every block: 'read <file>: N lines, <first> – <last>' (the times of the
+    file's first and last lines, when its lines carry one), and whether sos or sosview kept only its end. zero: the words
+    that say what was looked for ('0 lines with X'), put in front. '' without a file."""
+    if not rel or text is None:
+        return zero or ""
+    n = nlines(text)
+    if n == 0:
+        return join_notes(zero, "%s is in the report and empty (0 lines)" % rel)
+    a, b = _edge_times(text, ref_time(ctx or {})) if ctx is not None else (None, None)
+    out = "read %s: %s" % (rel, plural(n, "line")) + ((", " + when_span(a, b)) if a and b else "")
+    if t is not None and (t.tailed(rel) or t.cut(rel)):
+        out += " · sos kept only its end" if t.tailed(rel) else " · only its end was read"
+    return join_notes(zero, out)
+
+
+AUDIT_STALE_DAYS = 2      # an audit log whose newest record is older than this does not cover the present
+
+
+def audit_cover(text, ctx):
+    """What an audit.log holds: 'N lines, records 2026-08-02 10:11 – 2026-08-02 23:40 host time', and, when its newest
+    record is days before collection, that it does not cover the present. The times in the file are seconds since 1970."""
+    stamps = re.findall(r"msg=audit\((\d{9,10})\.", (text[:65536] + "\n" + text[-65536:]) if len(text) > 131072 else text)
+    n = nlines(text)
+    if not stamps:
+        return "%s, none with an audit time" % plural(n, "line") if n else "0 lines"
+    off = ctx.get("utc_offset")
+    conv = lambda s: _EPOCH + datetime.timedelta(seconds=int(s), minutes=off or 0)
+    a, b = conv(min(stamps, key=int)), conv(max(stamps, key=int))
+    out = "%s, records %s%s" % (plural(n, "line"), when_span(a, b, "%Y-%m-%d %H:%M"), " host time" if off is not None else " UTC")
+    ref = parse_when(ctx.get("collected", ""))
+    if ref and (ref - b).total_seconds() > AUDIT_STALE_DAYS * 86400:       # days apart: an unknown offset of hours does not matter
+        out += " · the newest record is %s before collection: this audit.log does not cover the time since" % plural((ref - b).days, "day")
+    return out
+
+
 def head_table(t, title, cands, n=20, learn=None, keep=None):
     """The first n rows of a table sos dumped from the database (psql aligned or csv), header kept."""
     text, rel = t.read(cands, limit=4 * 1024 * 1024)
     if text is None:
         return block(title, "grep -vE '^[[:space:]]*$|^\\([0-9]+ rows?\\)$' %s | head -%d" % (cands[0], n + 2), missing=cands, learn=learn)
     lines = [l for l in text.splitlines() if l.strip() and not re.match(r"^\(\d+ rows?\)$", l.strip())]
+    if re.search(r"^\(0 rows\)\s*$", text, re.M) and len(lines) <= 2:
+        # psql printed the header and "(0 rows)": the table is empty, and the block says so instead of showing a bare header
+        return block(title, "cat %s" % rel, [], [rel], learn=learn, approx=True,
+                     empty="(0 rows: %s holds only the table's header and psql's '(0 rows)')" % rel)
     if keep:
         lines = lines[:2] + [l for l in lines[2:] if re.search(keep, l, re.I)]
     more = max(0, len(lines) - (n + 2))
@@ -2038,7 +3854,7 @@ def dmesg_block(t, ctx):
     return block(title, "grep -iE '%s' %s | sed -E 's/[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-9a-f]/ADDR/g' | tac | awk '{t=$0; sub(/^\\[[^]]*\\] */,\"\",t); if(!(t in n))o[++c]=t; n[t]++} END {for(i=1;i<=c&&i<=15;i++) print n[o[i]], o[i]}'" % (DMESG_RX, rel),
                  ["%-*s %6s  %s" % (w, stamp[k], fmt_n(agg[k]), k) for k in order], [rel], approx=True,
                  note=("%s in %s distinct texts · the time is the kernel's own, of the text's newest line" % (plural(n, "line"), fmt_n(len(agg)))) if n else "",
-                 empty="(no such lines)", refs=raw_refs(rel, pairs, ex, q=lambda k: ""))
+                 empty="(0 of the %s of %s say error, fail or warn)" % (plural(nlines(text), "line"), rel), refs=raw_refs(rel, pairs, ex, q=lambda k: ""))
 
 
 FW_KEEP = r"\(active\)|interfaces|sources|services|ports|rich rules"
@@ -2052,6 +3868,7 @@ def firewall_block(t):
     if st is None and zt is None:
         return block(title, "cat sos_commands/firewalld/firewall-cmd_--state", missing=["sos_commands/firewalld/firewall-cmd_--state", "sos_commands/firewalld/firewall-cmd_--list-all-zones"])
     lines, cmds = [], []
+    waited = [x for x in ((st, srel), (zt, zrel)) if x[0] is not None and "Waiting on dbus connection" in x[0] and not re.search(r"\(active\)|^(running|not running)\s*$", x[0], re.M)]
     if st is not None:
         lines += [l for l in st.splitlines() if l.strip()]
         cmds.append("cat %s" % srel)
@@ -2065,7 +3882,20 @@ def firewall_block(t):
             if on and re.search(FW_KEEP, l) and not re.search(r":\s*$", l):
                 lines.append(l)
         cmds.append("awk '/\\(active\\)/{p=1} /^[[:space:]]*$/{p=0} p' %s | grep -E '%s' | grep -vE ':\\s*$'" % (zrel, FW_KEEP))
-    return block(title, "; ".join(cmds), lines, [x for x in (srel, zrel) if x], empty="(nothing recorded)")
+    note = None
+    if waited:
+        # firewall-cmd printed only that it was waiting: sos stopped it at its time limit. The state is then unknown from
+        # these files; what systemd says about the unit is the nearest fact.
+        sl, _ = t.read(["sos_logs/sos.log"], limit=32 * 1024 * 1024)
+        nto = len(re.findall(r"(?m)^.*firewall-cmd.*timed out.*$|^.*timed out.*firewall-cmd.*$", sl or "", re.I))
+        us = ((unit_status(t)[0] or {}).get("firewalld.service") or {})
+        ul = (unit_states(t)[0] or {}).get("firewalld.service", "") if not us.get("active") else ""
+        unit = ("firewalld.service is %s%s (systemctl status)" % (us["active"], (" since " + us["since"]) if us.get("since") else "")) if us.get("active") else \
+            ("firewalld.service is %s (systemctl list-units)" % ul) if ul else "firewalld.service is not in systemctl's output in this report"
+        note = join_notes("sos could not query firewalld: firewall-cmd printed only 'Waiting on dbus connection...' (%s)" % ", ".join(r for _, r in waited),
+                          ("%s of firewall-cmd in sos_logs/sos.log" % plural(nto, "time-out")) if nto else "",
+                          "what the zones allow is not in this report", unit)
+    return block(title, "; ".join(cmds), lines, [x for x in (srel, zrel) if x], note=note, empty="(nothing recorded)")
 
 
 def selinux_blocks(t, ctx):
@@ -2113,12 +3943,17 @@ def selinux_blocks(t, ctx):
         if ts:
             w = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=int(ts.group(1)))
             first, last = (w if first is None or w < first else first), (w if last is None or w > last else last)
-    note = ("%s · first %s · last %s UTC" % (plural(n, "denial"), first.strftime("%Y-%m-%d %H:%M"), last.strftime("%Y-%m-%d %H:%M"))) if n and first else ""
-    out.append(block(title, cmd, counted(top(agg, 15)), [rel], approx=True, note=note, empty="(no AVC denials in audit.log)",
+    # what the file holds is said in both blocks, with or without a denial: an old audit.log must not read as "none now"
+    cover = audit_cover(text, ctx)
+    tailnote = (" · sos kept only its end" if t.tailed(rel) else " · only its end was read") if (t.tailed(rel) or t.cut(rel)) else ""
+    stale = cover.partition(" · the newest record is ")[2]
+    note = join_notes("%s · first %s · last %s UTC" % (plural(n, "denial"), first.strftime("%Y-%m-%d %H:%M"), last.strftime("%Y-%m-%d %H:%M")),
+                      ("the newest record is " + stale) if stale else "") if n and first else ""
+    out.append(block(title, cmd, counted(top(agg, 15)), [rel], approx=True, note=note, empty="(0 AVC denials in %s: %s%s)" % (rel, cover, tailnote),
                      refs=raw_refs(rel, top(agg, 15), ex, q=lambda k: "")))
     den = sorted(set(m.group(0) for m in re.finditer(r"denied.*", text)))
-    out.append(fold(block("denied in audit.log: each distinct line", "grep -o 'denied.*' %s | sort -u" % rel, den[:ALL_LINES], [rel],
-                          note=join_notes(plural(len(den), "distinct line") if den else "", upto(den)[1]), empty="(no line with 'denied')")))
+    out.append(block("denied in audit.log: each distinct line", "grep -o 'denied.*' %s | sort -u" % rel, den[:ALL_LINES], [rel],
+                     note=join_notes(plural(len(den), "distinct line") if den else "", upto(den)[1]), empty="(0 lines with 'denied' in %s: %s%s)" % (rel, cover, tailnote)))
     return out
 
 
@@ -2143,8 +3978,31 @@ def s02_network(t, ctx):
                 lines.append("%-48s %s" % (rel, l.strip()))
                 srcs.append(rel)
                 prefs.append({"rel": rel, "raw": l.strip(), "q": ""})
-    out.append(block("proxy settings found in config files", "grep -sF proxy etc/rhsm/rhsm.conf | grep -v ^#; grep -sE '^  proxy_(url|port|username|password)' etc/foreman-installer/scenarios.d/*-answers.yaml; grep -sFi proxy etc/sysconfig/virt-who; grep -sE '^\\s*proxy' etc/dnf/dnf.conf etc/yum.conf; grep -s _proxy etc/environment",
-                     lines, sorted(set(srcs)), approx=True, empty="(no proxy settings in the files collected)", refs=prefs))
+    pcmd = "grep -sF proxy etc/rhsm/rhsm.conf | grep -v ^#; grep -sE '^  proxy_(url|port|username|password)' etc/foreman-installer/scenarios.d/*-answers.yaml; grep -sFi proxy etc/sysconfig/virt-who; grep -sE '^\\s*proxy' etc/dnf/dnf.conf etc/yum.conf; grep -s _proxy etc/environment"
+    pempty = "(no proxy settings in the files collected)"
+    if ctx.get("containerized"):         # 6.20: no installer answers and no virt-who sysconfig; Foreman's own proxy is a setting, the containers' an Environment= line
+        st, strel_ = t.read(["sos_commands/foreman/foreman_settings_table"], limit=8 * 1024 * 1024)
+        for l in (st or "").splitlines():
+            if re.search(r"\|\s*(http_proxy|content_default_http_proxy|http_proxy_except_list)\s*\|", l):
+                lines.append("%-48s %s" % (strel_, l.strip()))
+                srcs.append(strel_)
+                prefs.append({"rel": strel_, "raw": l.strip(), "q": ""})
+        units_ = sorted(t.glob("etc/containers/systemd/*.container"))
+        for r_ in units_:
+            tx_, _ = t.read([r_], limit=256 * 1024)
+            for l in (tx_ or "").splitlines():
+                if re.match(r"(?i)^Environment=['\"]?(https?_proxy|no_proxy)=", l.strip()):
+                    lines.append("%-48s %s" % (r_, l.strip()))
+                    srcs.append(r_)
+                    prefs.append({"rel": r_, "raw": l.strip(), "q": ""})
+        pcmd = ("grep -sF proxy etc/rhsm/rhsm.conf | grep -v ^#; grep -sE '^\\s*proxy' etc/dnf/dnf.conf etc/yum.conf; grep -s _proxy etc/environment; "
+                "grep -sE '\\| *(http_proxy|content_default_http_proxy|http_proxy_except_list) *\\|' sos_commands/foreman/foreman_settings_table; "
+                "grep -siE \"^Environment=.?(https?_proxy|no_proxy)=\" etc/containers/systemd/*.container")
+        pempty = ("(no proxy settings in the files collected: rhsm.conf, dnf.conf, etc/environment, %s and %s)" % (
+            "the Foreman settings table (it holds only the settings that were changed)" if st is not None else "the Foreman settings table (not collected)",
+            plural(len(units_), "container unit file")))
+    out.append(block("proxy settings found in config files", pcmd,
+                     lines, sorted(set(srcs)), approx=True, empty=pempty, refs=prefs))
     out.append(net_failures(t, ctx))
     facts = net_facts(t, ctx)
     if facts:
@@ -2167,26 +4025,41 @@ def s03_packages(t, ctx):
         if ctx.get("role") != "rhel" or sat:
             out.append(block("installed packages which contain satellite", "grep satellite %s" % rel, sat[:ALL_LINES], [rel], note=upto(sat)[1],
                              empty="(no package name contains satellite)"))
+        keys = [n for n in names if n.startswith("gpg-pubkey")]       # rpm lists each imported signing key as an entry: a key, not a package
         out.append(block("installed packages: count, and the Satellite / subscription / platform stack",
-                         "wc -l < %s; grep -oE '^(%s)\\S*' %s" % (rel, STACK_PKGS, rel),
-                         ["%s packages installed" % fmt_n(len(names))] + stack, [rel], approx=True))
+                         "grep -vc '^gpg-pubkey' %s; grep -oE '^(%s)\\S*' %s" % (rel, STACK_PKGS, rel),
+                         ["%s packages installed" % fmt_n(len(names) - len(keys))] + stack, [rel], approx=True,
+                         note=("%s in %s: %s and %s (signing keys rpm lists beside the packages; not counted)" % (
+                             plural(len(names), "line"), rel, plural(len(names) - len(keys), "package"), plural(len(keys), "gpg-pubkey entry", "gpg-pubkey entries"))) if keys else None))
+    if ctx.get("containerized"):
+        out.append(gems_block_620(t))
     text, rel = t.read(["sos_commands/rpm/package-data"], limit=16 * 1024 * 1024)
     if text is None:
         out.append(block("packages from other vendors", "cut -f1,4 sos_commands/rpm/package-data | grep -v 'Red Hat'", missing="sos_commands/rpm/package-data"))
     else:
-        rows, vendors = [], {}
+        rows, vendors, nkeys = [], {}, 0
         for l in text.splitlines():
             c = l.split("\t")
             cut = "\t".join(c[i] for i in (0, 3) if i < len(c))
             if "Red Hat" in cut or "katello-ca-consumer-" in cut:
                 continue
+            if cut.startswith("gpg-pubkey-"):       # an imported signing key, not a package
+                nkeys += 1
+                continue
             v = c[3].strip() if len(c) > 3 else ""
             vendors[v or "(none)"] = vendors.get(v or "(none)", 0) + 1
             rows.append(cut)
+        named = [v for v in vendors if v != "(none)"]
         rows.sort(key=lambda r: (r.split(None, 1)[1] if len(r.split(None, 1)) > 1 else "", r))      # sort -k2
         lines = rows[:ALL_LINES]
-        out.append(block("packages from other vendors", "cut -f1,4 %s | grep -v -e 'Red Hat' -e katello-ca-consumer- | sort -k2" % rel, lines, [rel], note=join_notes(plural(len(vendors), "vendor") if rows else "", upto(rows)[1]),
-                         approx=True, empty="(every package is from the OS vendor)"))
+        if rows:      # one line first: every vendor and its count, so a long sorted list cannot hide one
+            vs = sorted(vendors.items(), key=lambda kv: (-kv[1], kv[0]))
+            lines = ["by vendor: " + " · ".join("%s %s" % (v, fmt_n(n)) for v, n in vs[:10]) + (" · and %d more vendors" % (len(vs) - 10) if len(vs) > 10 else "")] + lines
+        out.append(block("packages from other vendors", "cut -f1,4 %s | grep -v -e 'Red Hat' -e katello-ca-consumer- -e '^gpg-pubkey-' | sort -k2" % rel, lines, [rel],
+                         note=join_notes(plural(len(named), "vendor"),
+                                         ("%s with no vendor recorded, shown as (none)" % plural(vendors["(none)"], "package")) if vendors.get("(none)") else "",
+                                         ("%s left out (signing keys, not packages)" % plural(nkeys, "gpg-pubkey entry", "gpg-pubkey entries")) if nkeys else "", upto(rows)[1]) if rows else None,
+                         approx=True, empty="(every package is from the OS vendor%s)" % ("; %s left out: signing keys, not packages" % plural(nkeys, "gpg-pubkey entry", "gpg-pubkey entries") if nkeys else "")))
     text, rel = t.read(["sos_commands/dnf/dnf_history", "sos_commands/dnf/dnf_history_list", "sos_commands/yum/yum_history", "sos_commands/dnf/dnf_-C_history",
                         "sos_commands/dnf/dnf*history*"])
     if text is None:
@@ -2194,6 +4067,7 @@ def s03_packages(t, ctx):
     else:
         hl, hmore = upto(text.splitlines())
         out.append(block("package transactions (dnf / yum history)", "cat %s" % rel, hl, [rel], learn="dnf-history", note=hmore))
+        out[-1]["dtx"] = "hist"                 # the page: a transaction row opens what it ran and changed (dnf_transactions)
     return out
 
 
@@ -2230,15 +4104,25 @@ def repolist(t):
 
 def _rhsm_conf(text):
     """rhsm.conf as {section: {key: value}}, with %(name)s references filled in from the same section."""
-    conf, sec = {}, None
+    conf, sec, last = {}, None, None
     for l in text.splitlines():
         m = re.match(r"^\s*\[([^\]]+)\]", l)
         if m:
             sec = conf.setdefault(m.group(1).strip().lower(), {})
+            last = None
+            continue
+        # sos masks proxy_password with a pattern that, when the password is empty, runs over the blank lines and masks
+        # the next word: the [rhsm] header that follows [server]. A bare ******** line after an empty proxy_password
+        # is that header.
+        if re.match(r"^\s*\*{4,}\s*$", l) and last == ("proxy_password", "") and "rhsm" not in conf:
+            sec = conf.setdefault("rhsm", {})
+            conf.setdefault("_notes", {})["rhsm"] = "sos masked the [rhsm] header"
+            last = None
             continue
         m = re.match(r"^\s*([A-Za-z_]+)\s*[=:]\s*(.*?)\s*$", l)
         if m and sec is not None:
             sec[m.group(1).lower()] = m.group(2)
+            last = (m.group(1).lower(), m.group(2))
     for sec in conf.values():
         for k, v in list(sec.items()):
             sec[k] = re.sub(r"%\((\w+)\)s", lambda r: sec.get(r.group(1).lower(), r.group(0)), v)
@@ -2257,10 +4141,14 @@ def content_source(t, enabled, rl):
         src.append(rel)
         c = _rhsm_conf(text)
         s, r = c.get("server", {}), c.get("rhsm", {})
+        mnote = (c.get("_notes") or {}).get("rhsm", "")
 
         def val(d, k, dflt):
             v = d.get(k, "")
-            return (v, "") if v else (dflt, " (not set; default)")
+            if not v and d is r and s.get(k):
+                # the [rhsm] header is missing or masked, so its keys were read under [server]
+                return s[k], " (read under [server]: sos masked the [rhsm] header)"
+            return (v, " (%s)" % mnote if mnote and d is r else "") if v else (dflt, " (not set; default)")
         host, h_d = val(s, "hostname", "subscription.rhsm.redhat.com")
         port, p_d = val(s, "port", "443")
         prefix, x_d = val(s, "prefix", "/subscription")
@@ -2283,7 +4171,13 @@ def content_source(t, enabled, rl):
         parts = (["Overall Status: " + overall.group(1).strip()] if overall else []) + (["Content Access Mode: " + mode.group(1).strip()] if mode else [])
         body = [l.strip() for l in st.splitlines() if l.strip() and not re.match(r"^[+\-\s]+$|^\s*System Status Details", l)]
         first = next((l for l in body if re.search(r"[:：]\s*\S", l)), body[0] if body else "(empty)")
-        lines.append("content access  %s" % (" · ".join(parts) if parts else first[:160]))
+        # no mode and no status line: the command printed a message (an error), not a status
+        pass
+        if overall and not mode:        # the file has a status and no content access line: the row is named for what it shows
+            lines.append("status          Overall Status: %s · content access: not printed (%s has no 'Content Access Mode' line)" % (overall.group(1).strip(), srel.rsplit("/", 1)[-1]))
+        else:
+            lines.append("content access  %s" % (" · ".join(parts) if parts else
+                                             "(no status: the command printed '%s' when sos ran)" % first[:140] if first != "(empty)" else first))
     rel_parts = []
     rt, rrel = t.read([sm + "subscription-manager_release_--show", sm + "subscription-manager_release"])
     if rt is None:
@@ -2292,7 +4186,10 @@ def content_source(t, enabled, rl):
         src.append(rrel)
         rlines = [l.strip() for l in rt.splitlines() if l.strip()] or ["(empty)"]
         shown = rlines[-1] if rlines[0].startswith("Traceback") else rlines[0]
-        rel_parts.append("subscription-manager release: %s" % re.sub(r"^Release:\s*", "", shown)[:80])
+        val = re.sub(r"^Release:\s*", "", shown)
+        if not re.match(r"^(\d+(\.\d+)?\w*|Release not set|\(empty\))$", val, re.I):     # a message, not a release
+            val = "(no release: the command printed '%s')" % val[:80]
+        rel_parts.append("subscription-manager release: %s" % val[:120])
     for d in ("etc/dnf/vars", "etc/yum/vars"):
         if not t.listdir(d) and not t.listdir(d.rsplit("/", 1)[0]):
             continue
@@ -2331,7 +4228,7 @@ def content_source(t, enabled, rl):
         cmds.append("head -20 %s" % " ".join(rest))
     cmd = "; ".join(cmds)
     where = {"registers to": (rel, r"^\s*hostname\s*[=:]"), "content from": (rel, r"^\s*baseurl\s*[=:]"), "repo CA": (rel, r"^\s*repo_ca_cert\s*[=:]"),
-             "proxy": (rel, r"^\s*proxy_hostname\s*[=:]"), "identity": (irel, r"\S"), "content access": (srel, r"Content Access Mode|Overall Status"),
+             "proxy": (rel, r"^\s*proxy_hostname\s*[=:]"), "identity": (irel, r"\S"), "content access": (srel, r"Content Access Mode|Overall Status"), "status": (srel, r"Overall Status"),
              "release": (rrel, r"\S"), "repos": (rl[1] if rl else None, r"\S")}
     refs = []
     for l in lines:
@@ -2389,14 +4286,18 @@ def s04_subscriptions(t, ctx):
             rows.append("%-26s %-32s enabled=%s  %s" % (n, rid[:32], en.group(1) if en else "1(default)", url.group(2) if url else ""))
             orefs.append({"rel": "etc/yum.repos.d/" + n, "raw": "[%s]" % rid, "q": ""})
     out.append(block("other repo files in /etc/yum.repos.d", "grep -sH -E '^\\[|^enabled|^baseurl' etc/yum.repos.d/*.repo | grep -v '/redhat.repo:'", rows,
-                     ["etc/yum.repos.d/"], approx=True, empty="(no other .repo files)", refs=orefs))
+                     ["etc/yum.repos.d/"], approx=True, refs=orefs,
+                     empty="(no other .repo file: etc/yum.repos.d holds %s%s)" % (
+                         plural(len(t.listdir("etc/yum.repos.d")), "file"), (": " + ", ".join(sorted(t.listdir("etc/yum.repos.d"))[:6])) if t.listdir("etc/yum.repos.d") else "")))
     out.append(cat(t, "dnf/yum excludes and version locks", ["etc/dnf/dnf.conf", "etc/yum.conf"], keep=r"^\s*(exclude|excludepkgs|includepkgs|best|proxy)"))
     rp, rprel = t.read(["installed-rpms"], limit=16 * 1024 * 1024)
     ut, utrel = t.read(UNITS)
     if rp is not None or ut is not None:
         ka = [l for l in (rp or "").splitlines() if re.match(r"^(katello-agent|gofer)", l)] + [re.sub(r"^\W+", "", l) for l in (ut or "").splitlines() if "goferd" in l]
         out.append(block("katello-agent and gofer packages, and the goferd unit", "grep -sE '^katello-agent|^gofer' %s; grep -s goferd %s" % (rprel or "installed-rpms", utrel or UNITS[0]),
-                         ka, [x for x in (rprel, utrel) if x], approx=True, empty="(not installed, and no goferd unit)"))
+                         ka, [x for x in (rprel, utrel) if x], approx=True,
+                         empty="(not installed, and no goferd unit · read: %s)" % " and ".join(x for x in (
+                             ("%s (%s)" % (rprel, plural(nlines(rp), "line"))) if rp is not None else "", ("%s (%s)" % (utrel, plural(nlines(ut), "line"))) if ut is not None else "") if x)))
     out += tail_blocks
     prods = sorted(t.glob("etc/pki/product/*.pem") + t.glob("etc/pki/product-default/*.pem"))
     out.append(block("product certificates (which RHEL products this host claims)", "ls etc/pki/product*/*.pem 2>/dev/null",
@@ -2404,11 +4305,15 @@ def s04_subscriptions(t, ctx):
     return out
 
 
+# an installer ERROR line: '2026-11-19 09:25:28 [ERROR ] [configure] …' (current kafo), '[ ERROR 2026-11-19 09:25:28 main] …'
+# (older kafo) or '[ERROR …' undated; the grep shown is the same pattern
+INST_ERR = re.compile(r"^(?:\d{4}-\d\d-\d\d[ T][\d:.]+ )?\[\s*ERROR\b")
+INST_ERR_GREP = "^([0-9]{4}-[0-9-]{5}[ T][0-9:.]+ )?\\[ *ERROR"
 INSTALLER_SCAN = 96 * 1024 * 1024     # bytes read of each installer log while looking for its run line
 INSTALLER_FILES = 80
 
 
-def installer_runs(t, rel):
+def installer_runs(t, rel, ctx=None):
     """Every run the installer logged, newest first: the installer starts a new log for each run and keeps the earlier
     ones beside it under dated names, so the runs are spread over satellite.log and satellite.*.log(.gz)."""
     stem = rel.rsplit("/", 1)[-1].split(".", 1)[0]
@@ -2438,7 +4343,8 @@ def installer_runs(t, rel):
     wide = max([len(name(r)) for r, _ in rows] or [0])
     packed = any(COMPRESSED.search(r) for r in read)
     cmd = "%s 'Running installer with args' var/log/foreman-installer/%s.* | sort -t: -k2 -r" % ("zgrep -a" if packed else "grep -a", stem)
-    note = "%s in %s" % (plural(len(rows), "run"), plural(len(read), "log")) + ((" · %d older logs not read" % more) if more else "")
+    note = "%s in %s" % (plural(len(rows), "run"), plural(len(read), "log")) + ((" · %d older logs not read" % more) if more else "") + \
+        " · every log of this name is listed here; the installer check reads %s" % installer_read_note(t, ctx)
     return block("all installer runs, from every installer log (newest first)", cmd, ["%-*s  %s" % (wide, name(r), l) for r, l in rows[:ALL_LINES]], read,
                  approx=True, learn="installer-log", note=note, empty="(no 'Running installer with args' line in %s)" % plural(len(read), "installer log"),
                  refs=[None if COMPRESSED.search(r) else {"rel": r, "raw": l, "q": ""} for r, l in rows[:ALL_LINES]])
@@ -2446,7 +4352,21 @@ def installer_runs(t, rel):
 
 def s05_installer(t, ctx):
     out = []
-    text, rel = t.read(INSTALLER, tail=True, limit=LOG_READ)
+    text, rel = t.read(installer_cands(t, ctx), tail=True, limit=LOG_READ)
+    if text is None and ctx.get("containerized"):
+        # 6.20 has no foreman-installer: foremanctl deploys Satellite, and logs every run in var/log/foremanctl/
+        b = deploy_runs_block(t, ctx, title="satellite-installer runs",
+                              lead="not on 6.20: there is no foreman-installer and no var/log/foreman-installer/ · foremanctl deploys Satellite: these are its runs "
+                                   "(the same table as section 22, 'deploy runs')")
+        b["learn"] = "installer-log"
+        out.append(b)
+        ptx, prel = t.read(["var/lib/foremanctl/parameters.yaml"], limit=1024 * 1024)
+        out.append(block("custom-hiera.yaml", "grep -viE 'password|secret|token' var/lib/foremanctl/parameters.yaml",
+                         [l for l in (ptx or "").splitlines() if l.strip() and not re.search(r"password|secret|token", l, re.I)], [prel] if prel else [], approx=True,
+                         note="not on 6.20: there is no custom-hiera.yaml (no Puppet installer) · the nearest file: the parameters foremanctl keeps from its deploy "
+                              "(password lines left out); the sizes it wrote into the container units are in section 18",
+                         empty="(not on 6.20: no custom-hiera.yaml; var/lib/foremanctl/parameters.yaml is not in this report)"))
+        return out
     if text is None:
         out.append(block("satellite-installer runs", "grep 'Running installer with args' var/log/foreman-installer/satellite.log",
                          missing="var/log/foreman-installer/satellite.log", learn="installer-log"))
@@ -2454,25 +4374,48 @@ def s05_installer(t, ctx):
         return out
     last = [l for l in text.splitlines() if re.search(r"Running installer with args|signal was", l)]
     out.append(block("last installer run: its arguments and exit signal", "grep -E 'Running installer with args|signal was' %s" % rel,
-                     last[-12:], [rel], learn="installer-log", empty="(no 'Running installer with args' or 'signal was' line)"))
-    out.append(installer_runs(t, rel))
+                     last[-12:], [rel], learn="installer-log", note=installer_others(t, ctx), empty="(no 'Running installer with args' or 'signal was' line)"))
+    out.append(installer_runs(t, rel, ctx))
     out.append(custom_hiera(t))
-    errs = [l for l in text.splitlines() if re.match(r"^\[\s*ERROR", l)]
-    out.append(block("[ERROR] lines in the installer log", "grep -E '^\\[ *ERROR' %s | tac" % rel, errs[::-1][:ALL_LINES], [rel], learn="installer-log",
+    errs = [l for l in text.splitlines() if INST_ERR.match(l)]
+    out.append(block("[ERROR] lines in the installer log", "grep -E '%s' %s | tac" % (INST_ERR_GREP, rel), errs[::-1][:ALL_LINES], [rel], learn="installer-log",
                      note=join_notes(plural(len(errs), "[ERROR] line"), span_of(errs, ctx), upto(errs)[1]), empty="(0 [ERROR] lines)"))
-    ends = [l for l in text.splitlines() if re.search(r"Success!|Upgrade completed|Puppet has finished|exit status \d+|signal was", l)]
-    out.append(block("how the runs ended", "grep -E 'Success!|Upgrade completed|Puppet has finished|exit status [0-9]+|signal was' %s | tac" % rel, ends[::-1][:ALL_LINES], [rel],
-                     note=join_notes(plural(sum(1 for l in ends if "Upgrade completed" in l), "'Upgrade completed' line"), upto(ends)[1]),
+    # how every run ended: the installer starts a new log per run, so the earlier runs are in its dated copies
+    ichunks = []
+    for r in installer_files(t, ctx):           # the same logs the installer check reads, newest first
+        try:
+            with open_log(os.path.join(t.root, r)) as fh:
+                ichunks.append((r, fh.read(LOG_READ).decode("utf-8", "replace")))
+        except Exception:
+            continue
+    ends = family_lines(ichunks, lambda l: bool(re.search(r"Success!|Upgrade completed|Puppet has finished|exit status \d+|signal was", l)))
+    isrcs = [r for r, _ in ichunks] or [rel]
+    out.append(block("how the runs ended", "zgrep -E 'Success!|Upgrade completed|Puppet has finished|exit status [0-9]+|signal was' var/log/foreman-installer/*.log* | tac",
+                     ends[::-1][:ALL_LINES], isrcs, approx=len(isrcs) > 1,
+                     note=join_notes(plural(sum(1 for l in ends if "Upgrade completed" in l), "'Upgrade completed' line"), upto(ends)[1], "read " + installer_read_note(t, ctx)),
                      empty="(no completion lines)"))
     out.append(block("last 20 lines of the installer log", "tail -20 %s" % rel, text.splitlines()[-20:], [rel]))
-    mt, mrel = t.read(["var/log/foreman-maintain/foreman-maintain.log"], tail=True, limit=LOG_READ)
-    if mt is None:
+    chunks, _, covers = read_log_family(t, ["var/log/foreman-maintain/foreman-maintain.log"], ctx)
+    if not chunks:
         out.append(block("satellite-maintain / foreman-maintain errors", "grep -E '^E,|FAIL' var/log/foreman-maintain/foreman-maintain.log", missing="var/log/foreman-maintain/foreman-maintain.log"))
     else:
-        e = [l for l in mt.splitlines() if re.match(r"^E,", l) or "[FAIL]" in l]
-        out.append(block("satellite-maintain / foreman-maintain errors", "grep -E '^E,|\\[FAIL\\]' %s | tail -15 | tac" % mrel, e[-15:][::-1], [mrel],
-                         note=span_of(e, ctx), empty="(no error lines)"))
+        e = family_lines(chunks, lambda l: bool(MAINT_ERR.search(l)))
+        srcs = [r for r, _ in chunks]
+        out.append(block("satellite-maintain / foreman-maintain errors", "zgrep -E '%s' var/log/foreman-maintain/foreman-maintain.log* | tail -15 | tac" % MAINT_ERR_GREP,
+                         e[-15:][::-1], srcs, approx=len(srcs) > 1, note=join_notes(plural(len(e), "error line"), span_of(e, ctx), "read " + covers),
+                         empty="(no error lines in %s)" % plural(len(srcs), "file")))
+        if ctx.get("role") in ("satellite", "capsule"):
+            fl, fnote = maint_failed_lines(t, ctx)
+            out.append(block("satellite-maintain runs that failed (last 30 days)",
+                             "zgrep -E 'command with arguments|%s' var/log/foreman-maintain/foreman-maintain.log*%s" % (MAINT_ERR_GREP, "; zgrep CRITICAL var/log/dnf.log*" if "dnf.log" in fnote else ""),
+                             fl, srcs + (["var/log/dnf.log"] if "dnf.log" in fnote else []), approx=True, note=fnote,
+                             empty="(no failed run in the last 30 days)"))
     return out
+
+
+# satellite-maintain's own errors (E, / [FAIL]) and those of the dnf it runs, which it logs without the E, prefix
+MAINT_ERR = re.compile(r"^E,|\[FAIL\]|Transaction (?:test|check) error|(?:^|\s)Error: |Scenario \[.*\] failed|ended up in failing state")
+MAINT_ERR_GREP = "^E,|\\[FAIL\\]|Transaction (test|check) error|Error: |Scenario \\[.*\\] failed|ended up in failing state"
 
 
 def free_in_gb(text, rel):
@@ -2521,7 +4464,8 @@ def s06_disk(t, ctx):
         lines = [l for i, l in enumerate(text.splitlines()) if i == 0 or re.match(r"^/dev/", l)]
         out.append(block("inodes", "awk 'NR==1 || /^\\/dev\\//' %s" % rel, lines, [rel]))
     rows, srcs, nrefs = [], [], []
-    for cands in (["var/log/messages"], JOURNAL[:1], PROD, ["var/log/candlepin/candlepin.log"], INSTALLER, ["var/log/rhsm/rhsm.log"]):
+    for cands in (["var/log/messages"], JOURNAL[:1], PROD, ["var/log/candlepin/candlepin.log"], installer_cands(t, ctx), ["var/log/rhsm/rhsm.log"]) + \
+            ((["var/log/foremanctl/foremanctl.log"],) if ctx.get("containerized") else ()):       # 6.20: the Satellite logs are in the two system logs; foremanctl has its own
         tx, r = t.read(cands, tail=True, limit=LOG_READ)
         if tx is None or r in srcs:
             continue
@@ -2570,6 +4514,47 @@ def _ps_rows(t):
     return rows, rel, hdr
 
 
+def pid_units(t):
+    """{pid: unit} from the process trees systemctl status prints under each service (CGroup:), kept on the tree."""
+    got = getattr(t, "_pid_units", None)
+    if got is not None:
+        return got
+    out, cur = {}, None
+    text, _ = t.read(STATUS_ALL, limit=32 * 1024 * 1024)
+    rows = (text or "").splitlines()
+    for i, l in enumerate(rows):
+        m = _UNIT_HEAD.match(l) or (_UNIT_HEAD_BARE.match(l) if i + 1 < len(rows) and rows[i + 1].lstrip().startswith("Loaded:") else None)
+        if m:
+            cur = m.group(1) if m.group(1).endswith(".service") else None
+            continue
+        if cur:
+            p = re.match(r"^\s+(?:CGroup: \S+\s*)?[│ ]*[├└]─(\d+) ", l)
+            if p:
+                out.setdefault(p.group(1), cur)
+    t._pid_units = out
+    return out
+
+
+def uid_units_note(t, rows, users):
+    """6.20: a container's processes show in ps under the number of the user inside the container. For each such row of
+    'memory by user': the services whose processes run under that number, from the process trees in systemctl status."""
+    pu = pid_units(t)
+    bits = []
+    for u, _ in users:
+        if not u.isdigit():
+            continue
+        units = {}
+        for c in rows:
+            if c[0] == u and c[1] in pu:
+                k = re.sub(r"\.service$", "", pu[c[1]])
+                units[k] = units.get(k, 0) + 1
+        if units:
+            bits.append("%s = the user inside the container%s of %s" % (u, "" if len(units) == 1 else "s", ", ".join(sorted(units))))
+        else:
+            bits.append("%s = a user number with no name on the host (none of its processes is in a service's process tree in systemctl status)" % u)
+    return join_notes("6.20: a number in place of a user name is the user inside a container" if bits else "", *bits)
+
+
 def s07_memory(t, ctx):
     out = [memory_block(t)]
     rows, rel, _ = _ps_rows(t)
@@ -2581,18 +4566,26 @@ def s07_memory(t, ctx):
         users = {}
         for c in rows:
             users[c[0]] = users.get(c[0], 0) + int(c[5])
-        out.append(block("memory by user (RSS, GB)", "awk 'NR>1{a[$1]+=$6} END{for(u in a) printf \"%%d %%8.2f GB  %%s\\n\", a[u], a[u]/1048576, u}' %s | sort -nr | sed 's/^[0-9]* //'" % rel,
-                         ["%8s GB  %s" % ("%.2f" % (v / 1048576.0), u) for u, v in sorted(sorted(users.items(), reverse=True), key=lambda x: -x[1])[:ALL_LINES]], [rel]))
+        out.append(block("memory by user (RSS, GiB)", "awk 'NR>1{a[$1]+=$6} END{for(u in a) printf \"%%d %%8.2f GiB  %%s\\n\", a[u], a[u]/1048576, u}' %s | sort -nr | sed 's/^[0-9]* //'" % rel,
+                         ["%8s GiB  %s" % ("%.2f" % (v / 1048576.0), u) for u, v in sorted(sorted(users.items(), reverse=True), key=lambda x: -x[1])[:ALL_LINES]], [rel],
+                         note=uid_units_note(t, rows, sorted(users.items(), key=lambda x: -x[1])[:ALL_LINES]) if ctx.get("containerized") else None))
         bycpu = sorted(rows, key=lambda c: -float(c[2]))[:6]
-        out.append(block("top processes by CPU", "sort -nrk3 %s | head -6" % rel,
-                         ["%-12s %6s%%  %s" % (c[0], c[2], c[10][:110]) for c in bycpu], [rel], approx=True))
+        # ps -m (ps_auxwwwm) lists every thread on a row of its own under its process, with '-' in the PID column: those are
+        # not processes. The commands leave them out, as the blocks do.
+        nthr = sum(1 for l in pstext.splitlines()[1:] if l.split()[1:2] == ["-"])
+        procs = ("awk '$2 != \"-\"' %s | " % rel) if nthr else ""
+        thr_note = ("%s of %s ('-' in the PID column: ps -m lists each thread under its process) left out: they are not processes" % (
+            plural(nthr, "thread row"), rel)) if nthr else None
+        out.append(block("top processes by CPU", (procs + "sort -nrk3 | head -6") if nthr else "sort -nrk3 %s | head -6" % rel,
+                         ["%-12s %6s%%  %s" % (c[0], c[2], c[10][:110]) for c in bycpu], [rel], approx=True, note=thr_note))
         def _cpu_secs(v):                        # ps TIME: [days-][hours:]minutes:seconds
             d, _, rest = v.rpartition("-")
             n = 0
             for p in rest.split(":"):
                 n = n * 60 + (int(p) if p.isdigit() else 0)
             return n + (int(d) * 86400 if d.isdigit() else 0)
-        out.append(block("processes running for a while (top 5 by the TIME column)", "sort -nr -k10 %s | head -n5" % rel, ps_sorted(pstext, 10, 5), [rel]))
+        out.append(block("processes running for a while (top 5 by the TIME column)", (procs + "sort -nr -k10 | head -n5") if nthr else "sort -nr -k10 %s | head -n5" % rel,
+                         ps_sorted("\n".join(l for l in pstext.splitlines() if l.split()[1:2] != ["-"]), 10, 5), [rel], note=thr_note))
         pg = {}
         for c in rows:
             m = re.match(r"postgres: (\w+) (\w+) \S+ (idle|active|idle in transaction)", c[10])
@@ -2600,14 +4593,31 @@ def s07_memory(t, ctx):
                 k = "%s@%s  %s" % (m.group(1), m.group(2), m.group(3))
                 pg[k] = pg.get(k, 0) + 1
         idle = [l for l in pstext.splitlines() if l.startswith("postgres") and l.rstrip().endswith("idle")]
+        pgsel = "grep ^postgres {0}"
+        if ctx.get("containerized"):        # 6.20: PostgreSQL runs in a container; ps shows its user as a number, so the process title is what tells
+            idle = [l for l in pstext.splitlines() if " postgres: " in l and l.rstrip().endswith("idle")]
+            pgsel = "grep ' postgres: ' {0}"
         out.append(block("PostgreSQL idle connections: candlepin, foreman, all",
-                         "grep ^postgres {0} | grep 'idle$' | grep -c 'candlepin candlepin'; grep ^postgres {0} | grep 'idle$' | grep -c 'foreman foreman'; grep ^postgres {0} | grep -c 'idle$'".format(rel),
+                         (pgsel + " | grep 'idle$' | grep -c 'candlepin candlepin'; " + pgsel + " | grep 'idle$' | grep -c 'foreman foreman'; " + pgsel + " | grep -c 'idle$'").format(rel),
                          ["%-10s %d" % ("candlepin", sum(1 for l in idle if "candlepin candlepin" in l)), "%-10s %d" % ("foreman", sum(1 for l in idle if "foreman foreman" in l)),
                           "%-10s %d" % ("all", len(idle))], [rel], approx=True))
         if pg:
             out.append(block("PostgreSQL connections by user@database and state", "grep -oE 'postgres: \\w+ \\w+ \\S+ (idle|active)' %s | sort | uniq -c" % rel,
                              counted(top(pg, 15)), [rel], approx=True))
-    out.append(grep(t, ctx, "out-of-memory kills", LOGS, r"Out of memory|oom-kill:|Killed process [0-9]+", last=ALL_LINES, flags=0))
+    src = oom_source(t, ctx)
+    if src is None:
+        out.append(block("out-of-memory kills", "grep -E 'Out of memory|oom-kill:|Killed process [0-9]+' var/log/messages", missing=LOGS))
+    else:
+        hits, srcs, cov, which, other = src
+        oi = oom_info(t, ctx)
+        dm = oi["dmesg"]
+        # an empty block says what each source holds: "0 kills in <file> (what its kernel lines cover) · 0 in <file> …"
+        out.append(block("out-of-memory kills", "%s -E 'Out of memory|oom-kill:|Killed process [0-9]+' %s | tail -%d | tac"
+                         % ("zgrep" if any(COMPRESSED.search(r) for r in srcs) else "grep", "var/log/messages*" if len(srcs) > 1 else srcs[0], ALL_LINES),
+                         hits[-ALL_LINES:][::-1], srcs, approx=len(srcs) > 1,
+                         note=join_notes(plural(len(hits), "matching line"), span_of(hits, ctx), "from " + cov, other,
+                                         ("dmesg (the kernel's own buffer%s) has %s" % (", whole since the boot" if dm["whole"] else "", plural(len(dm["kills"]), "kill"))) if dm else "")
+                         if hits else oi["text"], empty="(no matching lines)"))
     return out
 
 
@@ -2620,7 +4630,9 @@ BASE_UNITS = "rhsmcertd|virt-who|rhcd|yggdrasil|goferd|NetworkManager"
 
 
 def key_units(ctx):
-    return SAT_UNITS if ctx["role"] != "rhel" else BASE_UNITS
+    if ctx["role"] == "rhel":
+        return BASE_UNITS
+    return SAT_UNITS + ("|valkey|pulp-%s" % _UC if ctx.get("containerized") else "")      # 6.20: pulp-api, pulp-worker@N, valkey
 
 
 def _lead_sum(lines, col=0):
@@ -2666,7 +4678,9 @@ SUM_RULES = [     # block title starts with -> one line of counts and times for 
                                      if d and (d["bad"] or d["paused"]) else None)(b.get("tasks"))),
     ("PostgreSQL logs: ERROR / FATAL messages by text", lambda b: "PostgreSQL logs: %s with ERROR or FATAL in the texts shown" % plural(_lead_sum(b["lines"]), "line")),
     ("production.log error lines per day", lambda b: "production.log: %s" % plural(_lead_sum(b["lines"], 1), "error line")),
-    ("smart proxy (proxy.log) ERROR / WARNING lines per day", lambda b: "proxy.log: %s" % plural(_lead_sum(b["lines"], 1), "error or warning line")),
+    ("smart proxy (proxy.log) ERROR / WARNING lines per day", lambda b: "proxy.log%s: %s" % (
+        " (current file)" if "current file only" in (b.get("note") or "") else "", re.sub(r"^([\d,]+) lines?", lambda m: m.group(1) + " error or warning lines", (b.get("note") or "").split(" · ")[0])
+        if b.get("note") else plural(_lead_sum(b["lines"], 1), "error or warning line"))),
     ("failed Pulp tasks", lambda b: (lambda d: d and "Pulp: %s failed in the %s its table holds · newest %s" % (plural(d["failed"], "task"), "day" if d["days"] == 1 else "%d days" % d["days"] if d["days"] else "days", d["newest"]))(b.get("pulp"))),
     ("pulpcore error messages by text", lambda b: "pulpcore: %s in the texts shown" % plural(_lead_sum(b["lines"]), "error line")),
     ("5xx responses per hour", lambda b: "httpd: %s" % plural(_lead_sum(b["lines"]), "5xx response")),
@@ -2674,6 +4688,9 @@ SUM_RULES = [     # block title starts with -> one line of counts and times for 
     ("rhsm.log ERROR / WARNING", lambda b: "rhsm.log: %s in the texts shown" % plural(_lead_sum(b["lines"]), "ERROR or WARNING line")),
     ("certificates at a glance", lambda b: next(("certificates valid at collection, " + l[len("valid at collection: "):] for l in b["lines"] if l.startswith("valid at collection: ")), None)),
 ]
+
+
+_PART_READ = re.compile(r"sosview read the (?:last|first) ")
 
 
 def add_sums(secs):
@@ -2690,6 +4707,9 @@ def add_sums(secs):
                     except Exception:
                         text = None
                     if text and not re.search(r": 0 \w", text):
+                        if _PART_READ.search(b.get("note") or "") and not re.search(r"at least|≥", text):
+                            # counted from the part of a log sosview read: the number is a floor, said where it is shown
+                            text = re.sub(r"(?<![\w.])(\d[\d,]*)", r"at least \1", text, count=1) + " (part of a log read)"
                         b["sum"] = text
                     break
     return secs
@@ -2715,6 +4735,7 @@ def in_this_report(ctx, secs):
 
 STATUS_ALL = ["sos_commands/systemd/systemctl_status_--all", "sos_commands/systemd/systemctl_status"]
 _UNIT_HEAD = re.compile(r"^[^\w\s]{1,3} (\S+\.(?:service|socket|timer|mount|target|path|scope|slice|automount|swap))(?: - (.*))?$")
+_UNIT_HEAD_BARE = re.compile(r"^ ?(\S+\.(?:service|socket|timer|mount|target|path|scope|slice|automount|swap))(?: - (.*))?$")
 
 
 def unit_status(t):
@@ -2726,10 +4747,17 @@ def unit_status(t):
     units, cur = {}, None
     # systemctl's own complaints land in the middle of a line ("active (runniUnit x.service could not be found.\nng)"): the
     # two halves are joined again; line numbers still count the file's lines
-    for n, l in enumerate(re.sub(r"Unit \S+ could not be found\.\n", "\x00", text).splitlines(), 1):
-        n += l.count("\x00")
-        l = l.replace("\x00", "")
-        m = _UNIT_HEAD.match(l)
+    # lines are split on the newline only, as the file viewer and grep -n count them: a journal line under a unit can hold
+    # a form feed or a Unicode line separator, which splitlines() would count as a line end and shift every later link
+    rows = re.sub(r"Unit \S+ could not be found\.\n", "\x00", text).split("\n")
+    bare = True             # systemctl prints some units without the bullet in front (' pulp-api.service'): read when 'Loaded:' follows
+    extra = 0
+    for n, l in enumerate(rows, 1):
+        nxt = rows[n] if bare and n < len(rows) else ""
+        n += extra                            # the line's number in the file: each pair joined above it was two lines there
+        extra += l.count("\x00")
+        l = l.replace("\x00", "").rstrip("\r")
+        m = _UNIT_HEAD.match(l) or (_UNIT_HEAD_BARE.match(l) if bare and nxt.lstrip().startswith("Loaded:") else None)
         if m:
             cur = units.setdefault(m.group(1), {"desc": m.group(2) or "", "active": "", "since": "", "ago": "", "ended": "", "log": [], "ln": n})
             continue
@@ -2764,7 +4792,7 @@ def since_when(t, ctx, failed, listed=([], None), covered=()):
         """' · restarted N times' (and the memory now) as systemctl show has them; '' when it has neither."""
         d = show.get(u)
         n, m = _show_int(d, "NRestarts"), _show_int(d, "MemoryCurrent")
-        return ((" · restarted %s" % plural(n, "time")) if n else "") + ((" · %s" % human(m)) if mem and m is not None else "")
+        return ((" · restarted %s" % plural(n, "time")) if n else "") + ((" · %s" % human_i(m)) if mem and m is not None else "")
     lines, refs = [], []
     for u in sorted(u for u in failed if u not in units):          # listed as failed, with no entry in systemctl status
         lines.append("%-38s failed (in the list of failed units; systemctl status has no entry for it)" % u)
@@ -2873,7 +4901,11 @@ def s08_services(t, ctx):
             out.append(block(title, mcmd, services_lines(rows, show), srcs + ([shrel] if shrel else []), approx=True, learn="systemctl", refs=mrefs,
                              note=join_notes("%s for a %s · instances counted together · UP FOR is to the collection time" % (plural(len(rows), "service"), mrole),
                                              "restarts since boot, memory and open-file limits as systemctl show has them%s" % (
-                                                 "" if any("MemoryPeak" in d for d in show.values()) else " (this systemd keeps no memory peak)") if show else ""),
+                                                 "" if any("MemoryPeak" in d for d in show.values()) else " (this systemd keeps no memory peak)") if show else "",
+                                             "a row of several instances: MEMORY NOW is the sum of the instances and PEAK the sum of each instance's own highest "
+                                             "(not one moment: the instances need not have peaked together)" if show and any("MemoryPeak" in d for d in show.values()) and any(len(r[6]) > 1 for r in rows) else "",
+                                             "6.20: MEMORY is what systemd counts for the whole unit (MemoryCurrent); the containers table in section 22 shows podman stats "
+                                             "per container, measured differently: the two need not agree" if show and ctx.get("containerized") else ""),
                              empty="(none of the main services is in these files)"))
     if t.first(STATUS_ALL) is not None or t.first(UNITS) is None:
         out.insert(n_before, since_when(t, ctx, [re.sub(r"^\W+", "", l).split()[0] for l in f if l.strip()], listed, covered))
@@ -3016,7 +5048,7 @@ def s09_tasks(t, ctx):
         k = "%s,%s" % (r.get("state", ""), r.get("result", ""))
         pairs[k] = pairs.get(k, 0) + 1
     bad = [r for r in rows if (r.get("result") or "") in ("error", "warning")]
-    starts = sorted(x for x in ((r.get("started_at") or "")[:16] for r in rows) if re.match(r"\d{4}-\d\d-\d\d", x))
+    starts = sorted(w.strftime("%Y-%m-%d %H:%M") for w in (db_utc(r.get("started_at")) for r in rows) if w)        # a psql offset applied once
     lines = ["tasks           %s%s" % (fmt_n(len(rows)), (" · started %s → %s (UTC)" % (starts[0], starts[-1])) if starts else "")]
     refs = [None]
     # 1. how they ended, and how many of the failures are from the day before collection
@@ -3025,17 +5057,21 @@ def s09_tasks(t, ctx):
         ref = ref - datetime.timedelta(minutes=ctx["utc_offset"])      # the table's times are UTC
     recent = None
     if ref:
-        cut = (ref - datetime.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-        recent = sum(1 for r in bad if (r.get("started_at") or "")[:19].replace("T", " ") >= cut)
-    days = sorted(set((r.get("started_at") or "")[:10] for r in bad if re.match(r"\d{4}-\d\d-\d\d", r.get("started_at") or "")))
+        cut = ref - datetime.timedelta(hours=24)
+        recent = sum(1 for r in bad if (db_utc(r.get("started_at")) or datetime.datetime.min) >= cut)
+    days = sorted(set(w.strftime("%Y-%m-%d") for w in (db_utc(r.get("started_at")) for r in bad) if w))
     lines.append("error/warning   %s%s%s" % (fmt_n(len(bad)), (" · %s started in the 24 hours before collection" % fmt_n(recent)) if recent is not None and bad else "",
                                               (" · on %s, newest %s" % (plural(len(days), "day"), days[-1])) if days else ""))
     refs.append(["taskday:" + days[-1], ""] if days else None)
     # 2. what is not finished
     paused = sorted((r for r in rows if r.get("state") == "paused"), key=lambda r: r.get("started_at") or "")
     running = [r for r in rows if r.get("state") in ("running", "planning", "scheduled")]
-    lines.append("not finished    %s paused%s · %s running, planning or scheduled" % (
-        fmt_n(len(paused)), (" (oldest since %s)" % (paused[0].get("started_at") or "")[:16]) if paused and paused[0].get("started_at") else "", fmt_n(len(running))))
+    # planned: planned and waiting for the executor or a lock; it has not failed, so it is counted apart
+    planned = sorted((r for r in rows if r.get("state") == "planned"), key=lambda r: r.get("started_at") or "")
+    lines.append("not finished    %s paused%s · %s running, planning or scheduled%s" % (
+        fmt_n(len(paused)), (" (oldest since %s)" % (paused[0].get("started_at") or "")[:16]) if paused and paused[0].get("started_at") else "", fmt_n(len(running)),
+        (" · %s planned, waiting to run%s" % (fmt_n(len(planned)), (" (oldest since %s)" % (planned[0].get("started_at") or "")[:16]) if planned[0].get("started_at") else ""))
+        if planned else ""))
     refs.append(["task:" + str(paused[-1].get("id", "")), ""] if paused else None)
     # 3. which kinds of task fail
     labels = {}
@@ -3044,7 +5080,7 @@ def s09_tasks(t, ctx):
     tl = top(labels, 3)
     if tl:
         lines.append("failing most    %s%s" % (" · ".join("%s %s" % ((l or "(no label)").replace("Actions::", ""), fmt_n(n)) for l, n in tl),
-                                               (" · and %d more labels" % (len(labels) - 3)) if len(labels) > 3 else ""))
+                                               (" · and %s" % plural(len(labels) - 3, "more label")) if len(labels) > 3 else ""))
         refs.append(["tasklabel:" + tl[0][0], ""])
     # 4. what the errors say
     by_plan, msgs, srel = step_errors(t)
@@ -3089,7 +5125,8 @@ def s09_tasks(t, ctx):
     pl = [l for l in raw_[1:] if "paused" in l][::-1]
     out.append(block("paused tasks, the newest %d" % PAUSED_SHOWN, "grep paused %s | tac | head -n %d" % (rel, PAUSED_SHOWN), pl[:PAUSED_SHOWN], [rel],
                      note=("%s · the Tasks tab lists and opens them all" % plural(len(pl), "paused task")) if len(pl) > PAUSED_SHOWN else "",
-                     empty="(no paused tasks)", refs=[["task:" + str(r.get("id", "")), ""] for r in pz][:PAUSED_SHOWN] if len(pz) == len(pl) else None))
+                     empty="(0 paused tasks among the %s of %s)" % (plural(len(rows), "task"), rel),
+                     refs=[["task:" + str(r.get("id", "")), ""] for r in pz][:PAUSED_SHOWN] if len(pz) == len(pl) else None))
     return out
 
 
@@ -3115,25 +5152,57 @@ def s10_hammer(t, ctx):
     return out
 
 
+_PG_START = re.compile(r"^\W{0,2}\d{4}-\d\d-\d\d[ T]\d\d:\d\d")
+PG_PREFIX_MAX = 160        # the level (ERROR:, LOG:, DETAIL:) comes right after the line prefix (time, pid, user@db)
+
+
+def pg_log_line(l, timed=True):
+    """True for a line the PostgreSQL server wrote (prefix, then a level), False for the continuation lines of a logged
+    statement, which can hold any text (erratum descriptions mention 'deadlocks' and 'ERROR:'). In logs whose prefix has
+    no time, any line with a level near its start counts."""
+    if not l:
+        return False
+    if timed:
+        return bool(_PG_START.match(l)) and bool(re.search(r"\b(ERROR|FATAL|PANIC|LOG|DETAIL|HINT|CONTEXT|STATEMENT|WARNING|NOTICE):", l[:PG_PREFIX_MAX]))
+    return bool(re.match(r"^\S.{0,%d}?\b(ERROR|FATAL|PANIC|LOG|DETAIL|HINT|CONTEXT|STATEMENT|WARNING|NOTICE):" % PG_PREFIX_MAX, l))
+
+
 def s11_postgres(t, ctx):
     out = []
     logs = []
-    for g in PG_LOGS:
+    for g in PG_LOGS + (PG_LOGS_620 if ctx.get("containerized") else []):
         logs += t.glob(g)
     if not logs:
         out.append(block("PostgreSQL logs: ERROR / FATAL messages", "grep -hE 'ERROR|FATAL' var/lib/pgsql/data/log/*.log", missing="var/lib/pgsql/data/log/*.log", learn="pg-logs"))
     else:
         dead, allh, items, keys = [], [], [], {}
         rx_lv, rx_cut = re.compile(r"\b(ERROR|FATAL|PANIC):"), re.compile(r"^.*?\b(ERROR|FATAL|PANIC):\s*")
-        per_file = {}
+        per_file, parts, pe_by = {}, [], {}
         for r in logs[-8:]:
             tx, _ = t.read([r], tail=True, limit=LOG_READ)
             ne = nd = 0
-            for l in (tx or "").split("\n"):
-                if "ERROR" in l:
+            parts.append([])                          # postgresql-Mon.log … -Sun.log: name order is not time order
+            lines_ = (tx or "").split("\n")
+            timed = any(_PG_START.match(x) for x in lines_[:200] if x)
+            in_dead, pe_by[r] = False, []
+            for l in lines_:
+                real = pg_log_line(l, timed)          # a line the server wrote, not SQL or erratum text it quoted
+                if real and "ERROR:" in l[:PG_PREFIX_MAX]:
                     ne += 1
-                if ("ERROR:" in l or "FATAL:" in l or "PANIC:" in l) and rx_lv.search(l):   # plain-text check first
+                    pe_by[r].append(l)
+                if in_dead:                           # the lines that belong to a deadlock: DETAIL/HINT/CONTEXT and DETAIL's tab lines
+                    if real and re.search(r"\b(DETAIL|HINT|CONTEXT):", l[:PG_PREFIX_MAX]) or (not real and l.startswith("\t") and "Process " in l):
+                        dead.append((r, l))
+                    elif real:
+                        in_dead = False
+                if real and "deadlock detected" in l and re.search(r"\bERROR:\s+deadlock detected", l[:PG_PREFIX_MAX + 30]):
+                    dead.append((r, l))
+                    nd += 1
+                    in_dead = True
+                    continue
+                if real and ("ERROR:" in l or "FATAL:" in l or "PANIC:" in l) and rx_lv.search(l[:PG_PREFIX_MAX]):   # plain-text check first
                     allh.append(l)
+                    parts[-1].append(l)
                     m_ = rx_cut.match(l)
                     msg = (m_.group(1) + ": " + l[m_.end():]) if m_ else l
                     k = keys.get(msg)
@@ -3141,31 +5210,48 @@ def s11_postgres(t, ctx):
                         k = keys[msg] = generalize_paths(squash(msg))
                     mt = _ANY_TIME.search(l[:60])         # the log line prefix is set per site; the time is near the start
                     items.append((("%s %s" % mt.groups()) if mt else "", k, (r, l)))
-                if ("eadlock" in l or "EADLOCK" in l or "eadLock" in l) and "deadlock" in l.lower():
-                    dead.append((r, l))
-                    nd += 1
             per_file[r] = (ne, nd)
         glines, gpairs, gex = recent_groups(items, ALL_LINES)
+        pgtz = ""
+        if ctx.get("containerized"):        # 6.20: the server in the container writes its log in its own zone (log_timezone), not the host's
+            pcf, _ = t.read(PG_CONF_620 + PG_CONF, limit=1024 * 1024)
+            mz = re.search(r"^\s*log_timezone\s*=\s*'?([^'#\s]+)", pcf or "", re.M)
+            pgtz = "the times are the log's own%s, not host time" % ((": log_timezone = %s" % mz.group(1)) if mz else " (the container's clock, usually UTC)")
         out.append(block("PostgreSQL logs: ERROR / FATAL messages by text, newest first",
                          "grep -hE '(ERROR|FATAL|PANIC):' %s | sed -E 's/^([0-9-]+ [0-9:]{5})[^E]*.*((ERROR|FATAL|PANIC):.*)/\\1 \\2/' | sort | uniq -c -f2 | sort -k2,3 -r" % " ".join(logs[-8:]),
-                         glines, logs[-8:], approx=True, learn="pg-logs", note=join_notes(plural(len(allh), "line") if allh else "", span_of(allh, ctx), GROUP_NOTE if glines else ""), empty="(no ERROR/FATAL lines)",
+                         glines, logs[-8:], approx=True, learn="pg-logs", note=join_notes(plural(len(allh), "line") if allh else "", span_parts(parts, ctx), pgtz, GROUP_NOTE if glines else ""), empty="(no ERROR/FATAL lines)",
                          refs=raw_refs(None, gpairs, gex)))
         pe, pd = [], []
         for r in logs[-8:]:
-            tx, _ = t.read([r], tail=True, limit=LOG_READ)
             pre_ = (r + ":") if len(logs[-8:]) > 1 else ""
-            pe += [(r, l) for l in (tx or "").split("\n") if "ERROR" in l]
+            pe += [(r, l) for l in pe_by.get(r, [])]
             pd.append("%s%d ERROR · %d deadlock" % ((pre_,) + per_file.get(r, (0, 0))))
         many = len(logs[-8:]) > 1
-        out.append(folded_lines_block(t, ctx, "PostgreSQL logs: ERROR lines", pe, "grep -I ERROR %s" % " ".join(logs[-8:]), logs[-8:], many, "pg-logs",
-                                      "lines per file: " + ", ".join(pd), "(0 ERROR lines)"))
+        out.append(folded_lines_block(t, ctx, "PostgreSQL logs: ERROR lines", pe, "grep -I -E '^[0-9-]+ [0-9:.]+ .*ERROR:' %s" % " ".join(logs[-8:]), logs[-8:], many, "pg-logs",
+                                      join_notes("lines per file: " + ", ".join(pd) + " · lines the server wrote; ERROR inside logged SQL or erratum text is not counted", pgtz),
+                                      "(0 ERROR lines)"))
         out[-2] = fold(out[-2])
-        out.append(folded_lines_block(t, ctx, "deadlocks", dead, "grep -h -i deadlock %s" % " ".join(logs[-8:]), logs[-8:], many, None, "", "(none)"))
-    pc, pcrel = t.read(PG_CONF)
+        ndead = sum(v[1] for v in per_file.values())
+        out.append(folded_lines_block(t, ctx, "deadlocks", dead, "grep -h -A3 -E 'ERROR: +deadlock detected' %s" % " ".join(logs[-8:]), logs[-8:], many, None,
+                                      "%s ('ERROR:  deadlock detected') in %s%s, each with its DETAIL lines; the word inside logged SQL or erratum text is not counted" % (
+                                          plural(ndead, "deadlock"), plural(len(logs[-8:]), "PostgreSQL log file"),
+                                          (" (%s)" % ", ".join(r.rsplit("/", 1)[-1] for r in logs[-8:])) if not ndead else ""),
+                                      "(no 'deadlock detected' errors)"))
+    pc, pcrel = t.read(PG_CONF + (PG_CONF_620 if ctx.get("containerized") else []))
     if pc is None:
         out.append(block("postgresql.conf without comment and blank lines", "grep -v ^# postgresql.conf | grep -v ^$", missing=PG_CONF))
     else:
-        out.append(block("postgresql.conf without comment and blank lines", "grep -v ^# %s | grep -v ^$" % pcrel, [l for l in pc.splitlines() if l and not l.startswith("#")], [pcrel]))
+        pcl = [l for l in pc.splitlines() if l.strip() and not l.lstrip().startswith("#")]       # a comment can be indented (the file's tab-aligned notes)
+        out.append(block("postgresql.conf without comment and blank lines", "grep -vE '^[[:space:]]*(#|$)' %s" % pcrel, pcl, [pcrel],
+                         note="%s of the file's %s (comment lines, indented ones too, and blank lines left out)" % (plural(len(pcl), "setting line"), plural(nlines(pc), "line")),
+                         empty="(no setting: all %s of %s are comments or blank)" % (plural(nlines(pc), "line"), pcrel)))
+        if ctx.get("containerized") and pcrel in PG_CONF_620:
+            utx, urel = t.read(["etc/containers/systemd/postgresql.container"], limit=256 * 1024)
+            env = re.findall(r"^\s*Environment=['\"]?(POSTGRESQL_(?!\w*PASSWORD)\w+=[^'\"\n]*)", utx or "", re.M)
+            inc = re.findall(r"^\s*include(?:_if_exists)?\s*=?\s*'([^']+)'", pc, re.M)
+            if env and inc:
+                out[-1]["note"] = join_notes(out[-1]["note"], "6.20: the file ends by including %s (not in the report): the container writes the settings of its unit there, "
+                                             "and they win over the lines here: %s (%s)" % (inc[-1], ", ".join(env), urel))
     if ctx["role"] == "satellite" or t.exists("sos_commands/foreman/audits_table_count"):
         counts, srcs = [], []
         for name in ("audits_table_count", "logs_table_count"):
@@ -3188,6 +5274,11 @@ def s11_postgres(t, ctx):
     if prow is not None:
         pd = [c[10][:160] for c in prow if re.search(r"postgres\b.* -D ", c[10]) or re.search(r"postmaster\b.* -D ", c[10])]
         dl += ["process: " + x for x in pd[:2]]
+        if not pd and ctx.get("containerized"):         # 6.20: the server is the bare 'postgres' process of the postgresql container (no -D: the image sets PGDATA)
+            pc_ = [c for c in prow if c[10].strip() == "postgres"]
+            dl += ["process: the server runs inside the postgresql container: %s, pid %s, user %s (the number of the user inside the container), since %s"
+                   % (c[10].strip(), c[1], c[0], c[8]) for c in pc_[:1]]
+            pd = pc_[:1]
         if pd:
             dsrc.append(prel_)
     if dus or dl:
@@ -3196,11 +5287,15 @@ def s11_postgres(t, ctx):
     return out
 
 
+_PROXY_ERR = re.compile(r"\[[EF]\]|\bERROR\b|\bFATAL\b")     # what the timeline's proxy.log row counts
+
+
 def _proxy_log_blocks(t, ctx):
     """foreman-proxy (smart proxy) proxy.log: the first log to open on a Capsule. ERROR/WARN lines per day and by text."""
-    text, rel = t.read(PROXY_LOG, tail=True, limit=64 * 1024 * 1024)
+    text, rel, j = sat_read(t, ctx, "proxy", PROXY_LOG, limit=64 * 1024 * 1024)       # 6.20: the foreman-proxy unit's journal lines
     if text is None:
         return [block("smart proxy (proxy.log) ERROR / WARNING lines", "grep -E '\\[[EW]\\]|ERROR|WARN' var/log/foreman-proxy/proxy.log", missing=PROXY_LOG[0])]
+    sh = j["shown"] if j else rel
     hits = [l for l in text.splitlines() if re.search(r"\[[EWF]\]|\b(ERROR|WARN|WARNING|FATAL)\b", l)]
     days, dex, items = {}, {}, []
     for l in hits:
@@ -3216,12 +5311,16 @@ def _proxy_log_blocks(t, ctx):
         mt = _PROD_TIME.match(l)
         items.append((("%s %s" % mt.groups()) if mt else "", k, (rel, l)))
     glines, gpairs, gex = recent_groups(items, 25)
-    note = " · ".join(x for x in (plural(len(hits), "line") if hits else "", span_of(hits, ctx)) if x)
-    return [block("smart proxy (proxy.log) ERROR / WARNING lines per day", "grep -E '\\[[EW]\\]' %s | cut -c1-10 | sort -r | uniq -c" % rel, bars(days), [rel], approx=True,
-                  note=note, empty="(no ERROR / WARNING lines)", refs=day_refs(rel, days, dex)),
-            block("smart proxy (proxy.log) ERROR / WARNING lines by text, the 25 seen last (newest first)",
-                  "grep -E '\\[[EW]\\]' %s | awk '{t=substr($1,1,16); $1=$2=\"\"; n[$0]++; l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r | head -25" % rel,
-                  glines, [rel], approx=True, empty="(no ERROR / WARNING lines)", note=GROUP_NOTE if glines else "", refs=raw_refs(rel, gpairs, gex))]
+    nerr = sum(1 for l in hits if _PROXY_ERR.search(l))
+    zero_ = "0 ERROR / WARNING lines" if j else read_note(t, rel, text, ctx, zero="0 ERROR / WARNING lines")       # 6.20: the journal note below says what was read
+    note = " · ".join(x for x in (("%s (%s errors, %s warnings)" % (plural(len(hits), "line"), fmt_n(nerr), fmt_n(len(hits) - nerr))) if hits else zero_,
+                                  span_of(hits, ctx), current_only(t, rel)) if x)
+    t._proxy_counts = (len(hits), nerr, bool(current_only(t, rel)))
+    return [j620_mark(block("smart proxy (proxy.log) ERROR / WARNING lines per day", "grep -E '\\[[EW]\\]' %s | cut -c1-10 | sort -r | uniq -c" % sh, bars(days), [rel], approx=True,
+                            note=note, empty="(no ERROR / WARNING lines)", refs=day_refs(rel, days, dex)), j),
+            j620_mark(block("smart proxy (proxy.log) ERROR / WARNING lines by text, the 25 seen last (newest first)",
+                            "grep -E '\\[[EW]\\]' %s | awk '{t=substr($1,1,16); $1=$2=\"\"; n[$0]++; l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r | head -25" % sh,
+                            glines, [rel], approx=True, empty="(%s)" % zero_, note=GROUP_NOTE if glines else "", refs=raw_refs(rel, gpairs, gex)), j)]
 
 
 _ERR_IDS = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|\b[0-9a-f]{12,}\b")
@@ -3229,6 +5328,7 @@ _CP_MSG = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d)\S*\s+(?:\[[^\]]*\]\s*)*([A-Z
 _ERR_NUM_ID = re.compile(r"(?i)(\bids?\b[:=#]?\s*['\"]?)\d+")                 # 'with ID 5', 'id=12': the number is an id too
 _PROD_TIME = re.compile(r"^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)")
 _ANY_TIME = re.compile(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)")
+_ANY_TIME_S = re.compile(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d(?::\d\d)?)")   # with seconds: for comparisons with the boot time
 _CP_REQ = re.compile(r"\[req=([^,\]\s]+)")                    # candlepin.log: the request id a request and its response share
 
 
@@ -3251,35 +5351,86 @@ def recent_groups(items, n):
 GROUP_NOTE = "the time is the message's newest line, the count all its lines · ids are left out when grouping"
 
 
+_STARTED = re.compile(r"Started \w+ \"[^\"]*\" for (\S+)")
+
+
+def _req_client(lines, i, l):
+    """The client address of the Rails request a FATAL line belongs to: its 'Started … for ADDRESS' line carries the same
+    request id ([F|app|ab12cd34]) a few lines up. None when it is not found."""
+    m = re.match(r"^\S+ \[\w\|\w+\|(\w+)\]", l)
+    if not m:
+        return None
+    rid = "|" + m.group(1) + "]"
+    for j in range(i - 1, max(-1, i - 40), -1):
+        x = lines[j]
+        if rid in x[:60] and "Started " in x:
+            s_ = _STARTED.search(x)
+            return s_.group(1) if s_ else None
+    return None
+
+
+def _fatal_clients(fips):
+    """'requests for missing paths came mostly from 192.0.2.7 (4,820, 2026-09-02 19:01 – 19:06)': the top addresses
+    behind RoutingError FATAL lines, which on most sites are one scanner."""
+    if not fips:
+        return ""
+    top = sorted(fips.items(), key=lambda x: -x[1][2])[:3]
+    return "missing-path requests by client: " + ", ".join("%s ×%s (%s – %s)" % (ip, fmt_n(n), a[:16], b[11:16] if a[:10] == b[:10] else b[:16])
+                                                           for ip, (a, b, n) in top)
+
+
 def s12_foreman_logs(t, ctx):
     out = []
-    text, rel = t.read(PROD, tail=True, limit=64 * 1024 * 1024)
+    text, rel, j = sat_read(t, ctx, "prod", PROD, limit=64 * 1024 * 1024)       # 6.20: the foreman unit's journal lines
     if text is None:
         if ctx["role"] == "capsule":                         # a Capsule has no Foreman application, only the smart proxy
             return _proxy_log_blocks(t, ctx)
-        return [block("production.log errors", "grep -F '[E|' var/log/foreman/production.log", missing=PROD[0], learn="production.log")] + _foreman_db_blocks(t) + _proxy_log_blocks(t, ctx)
-    pcopies, pleft = read_copies(t, "var/log/foreman/production.log*", rel)
+        return [block("production.log errors", "grep -F '[E|' var/log/foreman/production.log", missing=PROD[0], learn="production.log")] + _foreman_db_blocks(t, ctx) + _proxy_log_blocks(t, ctx)
+    pcopies, pleft = read_copies(t, "var/log/foreman/production.log*", rel) if j is None else ([], [])
     pcopies = [(r, tx) for r, tx in pcopies if r != rel]
-    pall = "var/log/foreman/production.log*" if pcopies else rel
+    pall = "var/log/foreman/production.log*" if pcopies else (j["shown"] if j else rel)
     rx_e = re.compile(r"\[E\||\bERROR\b|\bFATAL\b")
     is_err = lambda l: ("[E|" in l or "ERROR" in l or "FATAL" in l) and rx_e.search(l)      # plain-text check first: most lines have none
-    errs, days, dex, drel = [], {}, {}, {}
+    errs, days, dex, drel, eparts = [], {}, {}, {}, []
+    fatal, f404, fdays, fips = 0, 0, {}, {}
     for r_, tx in pcopies[::-1] + [(rel, text)]:            # oldest copy first
-        for l in tx.split("\n"):
+        eparts.append([])
+        tl_ = tx.split("\n")
+        for li, l in enumerate(tl_):
+            if "[F|" in l[:40]:          # Rails FATAL: on most sites requests for paths that do not exist (scanners), counted apart
+                fatal += 1
+                m = re.match(r"^(\d{4}-\d\d-\d\d)", l)
+                if m:
+                    fdays[m.group(1)] = fdays.get(m.group(1), 0) + 1
+                nx = l + (tl_[li + 1] if li + 1 < len(tl_) else "")
+                if "RoutingError" in nx or "No route matches" in nx:
+                    f404 += 1
+                    ip = _req_client(tl_, li, l)
+                    if ip:
+                        w = l[:16].replace("T", " ")
+                        a_, b_, n_ = fips.get(ip, (w, w, 0))
+                        fips[ip] = (min(a_, w), max(b_, w), n_ + 1)
+                continue
             if is_err(l):
                 errs.append(l)
+                eparts[-1].append(l)
                 m = re.match(r"^(\d{4}-\d\d-\d\d)", l)
                 if m:
                     days[m.group(1)] = days.get(m.group(1), 0) + 1
                     dex[m.group(1)], drel[m.group(1)] = l, r_     # a day's last line, and the copy it is in
     psrc = [rel] + [r for r, _ in pcopies]
     out.append(block("production.log error lines per day", "%s -h -F '[E|' %s | cut -c1-10 | sort -r | uniq -c" % ("zgrep" if any(COMPRESSED.search(r) for r in psrc) else "grep", pall), bars(days), psrc, approx=True, learn="production.log",
-                     note=join_notes(plural(len(errs), "error line") if errs else "", span_of(errs, ctx), copies_note([(rel, "")] + pcopies, pleft)), empty="(no error lines)",
-                     refs=day_refs(rel, days, dex, drel)))
+                     note=join_notes(plural(len(errs), "error line") if errs else "", span_parts(eparts, ctx), copies_note([(rel, "")] + pcopies, pleft),
+                                     ("%s not counted here%s, %s" % (plural(fatal, "FATAL line"), (" (%d%% are requests for paths that do not exist: RoutingError, scanners)" % (100 * f404 // fatal)) if f404 * 2 >= fatal else "",
+                                                                   "on %s, the last %s" % (plural(len(fdays), "day"), max(fdays)) if fdays else "no dates")) if fatal else "",
+                                     _fatal_clients(fips)),
+                     empty="(no error lines)", refs=day_refs(rel, days, dex, drel)))
+    j620_mark(out[-1], j)
+    ctx["prod_fatal"] = (fatal, f404)
     # grouped by the first ten words of the message, ids taken out so that lines differing only in a uuid are one group;
     # the groups are listed by the time of their newest line, newest first
-    agg, ex, last, words, plain, oldform = {}, {}, {}, {}, [rel] + [r for r, _ in pcopies if not COMPRESSED.search(r)], False
-    for fi, (r, tx) in enumerate([(r, tx) for r, tx in pcopies[::-1] if not COMPRESSED.search(r)] + [(rel, text)]):     # oldest copy first
+    agg, ex, last, words, plain, oldform = {}, {}, {}, {}, [rel] + [r for r, _ in pcopies], False      # the same files the daily count read
+    for fi, (r, tx) in enumerate(pcopies[::-1] + [(rel, text)]):     # oldest copy first
         for l in tx.splitlines():
             if "[E" in l:
                 w_ = l.split()
@@ -3296,43 +5447,215 @@ def s12_foreman_logs(t, ctx):
     order = sorted(agg, key=lambda g: (last[g], agg[g]), reverse=True)[:40]
     pairs = [(g, agg[g]) for g in order]
     out.append(block("production.log errors, the 40 seen last, grouped by the first ten words of the message (newest first)",
-                     "grep -I -F '[E' var/log/foreman/production.log* | awk '{k=$3; for (i=4; i<=12; i++) k=k\" \"$i; n[k]++; t[k]=substr($1,1,16)} "
+                     ("grep -h -F '[E' %s" % j["shown"] if j else "zgrep -h -F '[E' var/log/foreman/production.log*") +
+                     " | awk '{k=$3; for (i=4; i<=12; i++) k=k\" \"$i; n[k]++; t[k]=substr($1,1,16)} "
                      "END {for (k in n) print t[k], n[k], k}' | sort -r | head -n40",
                      ["%-16s %6d  %s" % (last[g][0].replace("T", " ") or "(no time)", agg[g], words[g]) for g in order], plain, learn="production.log",
                      refs=raw_refs(rel, [(words[g], n) for g, n in pairs], dict((words[g], ex[g]) for g in order)), approx=True,
                      note=join_notes(plural(sum(agg.values()), "line") if agg else "", "the time is the group's newest line, the count all its lines · ids (uuids, long hex, the number after 'ID') are left out when grouping",
-                                     "read %s" % plural(len(plain), "file") if len(plain) > 1 else "",
-                                     ("%s left out, as grep -I does" % plural(len(pcopies) - len(plain) + 1, "compressed copy", "compressed copies")) if len(plain) < len(pcopies) + 1 else ""),
+                                     "read %s, the same as the daily count" % plural(len(plain), "file") if len(plain) > 1 else ""),
                      empty="(no line with [E)"))
-    out.append(cat(t, "last 20 lines of foreman cron.log", ["var/log/foreman/cron.log"]) if not t.first(["var/log/foreman/cron.log"]) else
-               block("last 20 lines of foreman cron.log", "tail -20 var/log/foreman/cron.log",
-                     (t.read(["var/log/foreman/cron.log"], tail=True, limit=LOG_READ)[0] or "").splitlines()[-20:], ["var/log/foreman/cron.log"]))
+    j620_mark(out[-1], j)
+    jc = j620_read(t, ctx, "cron") if not t.first(["var/log/foreman/cron.log"]) else None
+    if jc is not None:               # 6.20: Foreman's cron jobs are the foreman-recurring@<hourly|daily|weekly|monthly> units; they log to the journal
+        out.append(j620_mark(block("last 20 lines of foreman cron.log", "tail -20 %s" % jc["shown"], jc["text"].splitlines()[-20:], [jc["rel"]],
+                                   note="6.20: Foreman's cron jobs run as the units foreman-recurring@hourly, @daily, @weekly and @monthly (section 19 lists their timers)",
+                                   empty="(no line of a foreman-recurring unit)"), jc))
+    else:
+        out.append(cat(t, "last 20 lines of foreman cron.log", ["var/log/foreman/cron.log"]) if not t.first(["var/log/foreman/cron.log"]) else
+                   block("last 20 lines of foreman cron.log", "tail -20 var/log/foreman/cron.log",
+                         (t.read(["var/log/foreman/cron.log"], tail=True, limit=LOG_READ)[0] or "").splitlines()[-20:], ["var/log/foreman/cron.log"],
+                         empty="(var/log/foreman/cron.log is in the report and empty (0 lines)%s)" % ("; " + current_only(t, "var/log/foreman/cron.log") if current_only(t, "var/log/foreman/cron.log") else "")))
     out.append(cat(t, "Foreman settings: proxy, download policy, tasks, registration", ["sos_commands/foreman/foreman_settings_table"],
                    keep=r"^\s*(id|name)\b|proxy|download_policy|foreman_tasks|unregister|registration|default_|ssl_|ignore_puppet|remote_execution_(ssh|connect)", learn="foreman_settings"))
-    out.append(fold(cat(t, "Foreman settings.yaml", ["etc/foreman/settings.yaml"])))
+    out.append(fold(cat(t, "Foreman settings.yaml", ["etc/foreman/settings.yaml"] + (["sos_containers/foreman/etc/foreman/settings.yaml"] if ctx.get("containerized") else []))))
     if t.exists("var/log/puppetlabs/puppetserver/puppetserver.log"):
         out.append(fold(grep(t, ctx, "Puppet server: ERROR lines (newest first)", ["var/log/puppetlabs/puppetserver/puppetserver.log"], r"ERROR", last=ALL_LINES, flags=0), approx=True))
-    return out + _foreman_db_blocks(t) + _proxy_log_blocks(t, ctx)
+    return out + _foreman_db_blocks(t, ctx) + _proxy_log_blocks(t, ctx)
 
 
-def _foreman_db_blocks(t):
+PUMA_STATUS = ["sos_commands/foreman/foreman-puma-status", "sos_commands/foreman/pumactl_stats"]
+
+
+def puma_620(t):
+    """6.20: sos does not run foreman-puma-status (Puma is inside the foreman container). The nearest facts the report
+    has: the Puma settings foremanctl gave the container, and the Puma processes in ps."""
+    lines, src = [], []
+    tx, rel = t.read(["etc/containers/systemd/foreman.container"])
+    for l in (tx or "").splitlines():
+        if re.match(r"^\s*Environment=['\"]?FOREMAN_PUMA_", l):
+            lines.append("%s: %s" % (rel, l.strip()))
+    if tx is not None:
+        src.append(rel)
+    rows, prel, _ = _ps_rows(t)
+    if rows is not None:
+        src.append(prel)
+        nw = sum(1 for c in rows if re.search(r"puma: cluster worker", c[10]))
+        master = [c[10] for c in rows if re.match(r"^puma \d", c[10])]
+        lines.append("%s: %s, %s%s" % (prel, plural(nw, "'puma: cluster worker' process", "'puma: cluster worker' processes"),
+                                         plural(len(master), "puma master process", "puma master processes"), (": " + clean(master[0], 120)) if master else ""))
+    return block("Puma (Foreman web server) workers as collected",
+                 "grep -sE '^Environment=.?FOREMAN_PUMA_' etc/containers/systemd/foreman.container; grep -scF 'puma: cluster worker' %s" % (prel or PS[0]),
+                 lines, src, approx=True, empty="(not on 6.20: sos does not run foreman-puma-status, and neither foreman.container nor ps is in this report)",
+                 note="not on 6.20: sos does not run foreman-puma-status there (Puma runs inside the foreman container) · the nearest facts: the Puma settings "
+                      "of the foreman container and the Puma processes in ps at collection")
+
+
+def _foreman_db_blocks(t, ctx=None):
     """What the Foreman database holds about smart proxies and logins, and the web server's workers (sos foreman plugin)."""
     return [head_table(t, "smart proxies the Satellite knows, with their features (database)", ["sos_commands/foreman/smart_proxies"], 40),
             head_table(t, "authentication sources (database)", ["sos_commands/foreman/foreman_auth_table"], 20),
-            cat(t, "Puma (Foreman web server) workers as collected", ["sos_commands/foreman/foreman-puma-status", "sos_commands/foreman/pumactl_stats"])]
+            puma_620(t) if ctx and ctx.get("containerized") and not t.first(PUMA_STATUS) else cat(t, "Puma (Foreman web server) workers as collected", PUMA_STATUS)]
 
 
-ACCESS_RX = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) ')
+# the request is "METHOD URI PROTOCOL", or "-" when httpd got no request line (a connection that timed out: status 408)
+ACCESS_RX = re.compile(r'^(\S+) \S+ \S+ \[([^\]]+)\] "(?:(\S+) (\S+)[^"]*|[^" ]*)" (\d{3}) ')
+
+
+IP_ADDR = ["ip_addr", "sos_commands/networking/ip_-o_addr", "sos_commands/networking/ip_-d_address", "sos_commands/networking/ip_address"]
+AH_LIMITS = (("AH00484", "MaxRequestWorkers"), ("AH03490", "scoreboard full"))
+_ERRLOG_DAY = re.compile(r"^\[\w{3} (\w{3}) +(\d{1,2}) [\d:.]+ (\d{4})\]")
+_MONTHS = dict((m, i) for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1))
+
+
+def podman_subnets(t):
+    """The subnets of this host's podman networks (sos_commands/podman/networks/podman_network_inspect_*), as ipaddress
+    networks; [] when none is in the report."""
+    import ipaddress
+    out = []
+    for r in sorted(t.glob("sos_commands/podman/networks/podman_network_inspect_*")):
+        tx, _ = t.read([r], limit=1024 * 1024)
+        for m in re.finditer(r'"subnet"\s*:\s*"([0-9a-fA-F:.]+/\d+)"', tx or ""):
+            try:
+                n = ipaddress.ip_network(m.group(1), strict=False)
+            except ValueError:
+                continue
+            if n not in out:
+                out.append(n)
+    return out
+
+
+def _in_nets(addr, nets):
+    if not nets:
+        return False
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in nets)
+
+
+def own_addresses(t):
+    """The addresses this host has (ip addr), without the prefix length, plus the loopback ones. Cached on the tree."""
+    got = getattr(t, "_own_addr", None)
+    if got is not None:
+        return got
+    text, _ = t.read(IP_ADDR)
+    out = set(re.findall(r"\binet6?\s+([0-9A-Fa-f:.]+)(?:/\d+)?", text or ""))
+    out = set(a.lower() for a in out if not a.lower().startswith("fe80:"))
+    t._own_addr = out
+    return out
+
+
+def _http_day(when, memo={}):
+    """'02/Nov/2026:10:00:00 +0000' -> '2026-11-02' (the access log's day, as it is written)."""
+    k = when[:11]
+    d = memo.get(k)
+    if d is None:
+        p = k.split("/")
+        d = memo[k] = ("%s-%02d-%s" % (p[2], _MONTHS.get(p[1], 0), p[0])) if len(p) == 3 and p[1] in _MONTHS else ""
+    return d
+
+
+STREAM_CHUNK = 16 * 1024 * 1024
+
+
+def diff_host_note(old, new):
+    """--diff compares two reports of one host: a name written with and without its domain is the same host."""
+    if (old or "").lower() == (new or "").lower():
+        return ""
+    if short_name(old) == short_name(new):
+        return "the host name changed from %s to %s (same short name: the same host)" % (old, new)
+    return "the host names differ: --diff is meant for two reports of the same host"
+
+
+def stream_lines(t, rel):
+    """Every line of a file (compressed or not), read in pieces so a large log is never held whole."""
+    try:
+        fh = open_log(os.path.join(t.root, rel))
+    except Exception:
+        return
+    with fh:
+        rest = b""
+        while True:
+            b = fh.read(STREAM_CHUNK)
+            if not b:
+                break
+            b = rest + b
+            cut = b.rfind(b"\n")
+            if cut < 0:
+                rest = b
+                continue
+            rest = b[cut + 1:]
+            for l in b[:cut + 1].decode("utf-8", "replace").splitlines():
+                yield l
+        if rest:
+            yield rest.decode("utf-8", "replace")
 
 
 def s13_httpd(t, ctx):
     out = []
     et, erel = t.read(HTTPD_ERR, tail=True, limit=LOG_READ)
-    if et is None:
+    # 6.20: the Satellite virtual hosts send their errors to the journal (ErrorLog "|systemd-cat -t httpd-ssl-error"); httpd's own
+    # error_log is still a file. Both are read: the file as before, then the tagged lines.
+    je = j620_read(t, ctx, "httpd_error")
+    if et is None and je is None:
         out.append(block("error_log lines with 'queue', per date", "grep -F queue var/log/httpd/error_log | awk '{print $2, $3}' | cut -d: -f1,2 | uniq -c", missing=HTTPD_ERR))
+        out.append(block("Apache worker limits per day: AH00484 (MaxRequestWorkers), AH03490 (scoreboard full)", "grep -E 'AH00484|AH03490' var/log/httpd/error_log*", missing=HTTPD_ERR))
     else:
+        echunks, _, ecov = read_log_family(t, [erel], ctx) if et is not None else ([], None, "")      # error_log and error_log-20261025(.gz): a full queue is often days back
+        jnote = ""
+        if je is not None:
+            jnote = ("6.20: with the %s %s lines of %s (the Satellite virtual hosts log their errors to the journal)" % (fmt_n(je["n"]), J620_LABEL["httpd_error"], je["rel"])) if je["n"] else \
+                "6.20: the Satellite virtual hosts log their errors to the journal: no %s line in %s" % (J620_LABEL["httpd_error"], " or ".join(je["tried"]))
+            if je["n"]:
+                echunks = [(je["rel"], je["text"])] + echunks
+                ecov = join_notes(ecov, je["rel"]) if ecov else je["rel"]
+            if erel is None:
+                erel = je["rel"]
+        jsh = je["shown"] if je is not None and je["n"] else ""
         runs, full = [], 0
-        for l in et.splitlines():
+        ah, ahx = {}, {}
+        for _, ct in echunks:                                   # worker limits: a literal test on the whole text first, most logs have none
+            if "AH00484" not in ct and "AH03490" not in ct:
+                continue
+            for l in ct.split("\n"):
+                code = "AH00484" if "AH00484" in l else ("AH03490" if "AH03490" in l else "")
+                if not code:
+                    continue
+                m = _ERRLOG_DAY.match(l)
+                day = ("%s-%02d-%02d" % (m.group(3), _MONTHS.get(m.group(1), 0), int(m.group(2)))) if m else "(no date)"
+                c = ah.setdefault(day, {})
+                c[code] = c.get(code, 0) + 1
+                ahx[day] = l
+        esrc = [r for r, _ in echunks] or [erel]
+        ctx["_ah_days"] = ah
+        # what the empty blocks read: the lines of every file, and the first and last time in them
+        e_n = sum(nlines(ct) for _, ct in echunks)
+        e_edges = [w for _, ct in echunks for w in _edge_times(ct, ref_time(ctx)) if w]
+        eread = "the %s of %s%s" % (plural(e_n, "line"), (", ".join(r.rsplit("/", 1)[-1] for r, _ in echunks[:4]) + (" and %d more" % (len(echunks) - 4) if len(echunks) > 4 else ""))
+                                    if echunks else "no file", (", " + when_span(min(e_edges), max(e_edges))) if e_edges else "")
+        egrep = lambda opts: ("%s %s %s" % (("zgrep", opts, erel + "*") if len(esrc) > 1 else ("grep", opts, erel))) if not jsh else \
+            ("grep %s %s" % (opts, jsh) if et is None else "zcat -f %s | cat - %s | grep %s" % (erel + ("*" if len(esrc) > 2 else ""), jsh, opts.replace("-h ", "")))
+        out.append(block("Apache worker limits per day: AH00484 (MaxRequestWorkers), AH03490 (scoreboard full)",
+                         "%s | awk '{print $5, $2, $3, $10}' | sort | uniq -c" % egrep("-h -E 'AH00484|AH03490'"),
+                         ["%s   %s" % (d, " · ".join("%s %s" % (k, fmt_n(ah[d][k])) for k, _ in AH_LIMITS if ah[d].get(k))) for d in sorted(ah, reverse=True)][:ALL_LINES],
+                         esrc, approx=True, empty="(no AH00484 or AH03490 line)",
+                         note=join_notes(("%s with AH00484 or AH03490" % plural(sum(sum(c.values()) for c in ah.values()), "line")) if ah else "0 AH00484 or AH03490 lines in " + eread,
+                                         "AH00484: every worker busy, new connections wait in the listen queue · AH03490: no free scoreboard slot (ServerLimit)",
+                                         ("read " + ecov) if len(esrc) > 1 and ah else "", jnote)))
+        for l in (x for _, ct in reversed(echunks) for x in ct.splitlines()):     # oldest copy first
             if "queue" not in l:
                 continue
             full += "Request queue is full" in l
@@ -3342,19 +5665,34 @@ def s13_httpd(t, ctx):
                 runs[-1][1] += 1
             else:
                 runs.append([k, 1])
+        esrc = [r for r, _ in echunks] or [erel]
         out.append(block("error_log lines with 'queue', per date (newest first)",
-                         "grep -F queue %s | awk '{print $2, $3}' | cut -d: -f1,2 | uniq -c | tac" % erel,
-                         ["%7d %s" % (c, k) for k, c in runs[::-1][:ALL_LINES]], [erel],
-                         note=join_notes(plural(full, "'Request queue is full' line"), upto(runs)[1]), empty="(no line with queue)"))
-    text, rel = t.read(ACCESS, tail=True, limit=64 * 1024 * 1024)
-    if text is None:
+                         "%s | awk '{print $2, $3}' | cut -d: -f1,2 | uniq -c | tac" % egrep("-h -F queue"),
+                         ["%7d %s" % (c, k) for k, c in runs[::-1][:ALL_LINES]], esrc, approx=len(esrc) > 1 or bool(jsh),
+                         note=join_notes(("%s with 'queue'%s" % (plural(sum(c for _, c in runs), "line"), (", %s of them 'Request queue is full'" % fmt_n(full)) if full else ""))
+                                         if runs else "0 lines with 'queue' in " + eread,
+                                         upto(runs)[1], ("read " + ecov) if len(esrc) > 1 and runs else "", jnote), empty="(no line with queue)"))
+    rel = t.first(ACCESS)
+    j = j620_read(t, ctx, "httpd_access") if rel is None else None       # 6.20: httpd logs its requests to the journal
+    if rel is None and j is None:
         out.append(block("access log", "awk '{print $9}' var/log/httpd/foreman-ssl_access_ssl.log | sort | uniq -c", missing=ACCESS[0], learn="access-log"))
         return out
+    if j:
+        rel = j["rel"]
+    sh, n0 = j["shown"] if j else rel, len(out)
+    ends = ([], [])                              # the first and last lines: the period the file covers
     ips, five, scan = {}, {}, []
     iph = {}                                     # client address and hour
     exi, exf = {}, {}
     n = 0
-    for l in text.splitlines():
+    own = own_addresses(t)
+    codes, selfr, selfx = {}, 0, []              # {day: {status: count}}; /rhsm requests from this host's own addresses
+    for l in (j["text"].splitlines() if j else stream_lines(t, rel)):                 # the whole file, as the timeline reads it (a 300 MB log is common)
+        if len(ends[0]) < 5:
+            ends[0].append(l)
+        ends[1].append(l)
+        if len(ends[1]) > 5:
+            del ends[1][0]
         f = l.split()                               # every line counts, by its fields, as awk counts it
         fld = lambda i: f[i] if len(f) > i else ""
         if f:
@@ -3367,21 +5705,110 @@ def s13_httpd(t, ctx):
             continue
         n += 1
         ip, when, meth, uri, code = m.groups()
+        uri = uri or ""
+        dc = codes.get(when[:11])
+        if dc is None:
+            dc = codes[when[:11]] = {}
+        dc[code] = dc.get(code, 0) + 1
+        if uri.startswith("/rhsm") and ip.lower() in own:
+            selfr += 1
+            if len(selfx) < 5:
+                selfx.append(l)
         if code.startswith("5"):
             h = when[:14].replace(":", " ", 1)
             five[h] = five.get(h, 0) + 1
             exf[h] = l
         if code == "404" and l.rstrip().endswith('"-" "-"') and len(scan) < 10:
             scan.append(l)
-    out.append(block("5xx responses per hour (busiest 24)", "awk '$9 ~ /^5/ {print substr($4,2,14)}' %s | uniq -c | sort -rn | head -24" % rel,
+    out.append(block("5xx responses per hour (busiest 24)", "awk '$9 ~ /^5/ {print substr($4,2,14)}' %s | uniq -c | sort -rn | head -24" % sh,
                      counted(sorted(top(five, 24), key=lambda kv: kv[0]) if five else []), [rel], approx=True, empty="(no 5xx responses)", learn="access-log",
-                     note=" · ".join(x for x in (plural(n, "request"), span_of(text.splitlines()[:5] + text.splitlines()[-5:], ctx)) if x),
+                     note=" · ".join(x for x in (plural(n, "request"), plural(sum(five.values()), "5xx response"), span_of(ends[0] + ends[1], ctx),
+                                                 "every day the file holds, the whole file read; the timeline counts the same file for its 7 days") if x),
                      refs=raw_refs(rel, sorted(top(five, 24), key=lambda kv: kv[0]), exf, q=lambda k: "")))
-    out.append(block("top 20 client addresses", "awk '{print $1}' %s | sort | uniq -c | sort -rn | head -20" % rel, counted(top_nr(ips, 20)), [rel],
-                     approx=True, refs=raw_refs(rel, top_nr(ips, 20), exi, q=lambda k: "re:^" + re.escape(k) + " ")))
-    out.append(fold(block("top 20 client addresses by minute", "awk '{print $1,$4}' %s | cut -d: -f1,2,3 | sort | uniq -c | sort -nr | head -n20" % rel,
+    days = {}
+    for k, dc in codes.items():
+        d = _http_day(k)
+        tot = days.setdefault(d or k, {})
+        for c, v in dc.items():
+            tot[c] = tot.get(c, 0) + v
+    n431 = sum(dc.get("431", 0) for dc in days.values())
+    out.append(block("status codes per day, from the access log (newest first)",
+                     "awk -F'\"' '{split($1, a, \"[\"); split($3, s, \" \"); print substr(a[2], 1, 11), s[1]}' %s | sort | uniq -c" % sh,
+                     ["%s   %s" % (d, " · ".join("%s %s" % (c, fmt_n(v)) for c, v in sorted(days[d].items()))) for d in sorted(days, reverse=True)][:ALL_LINES],
+                     [rel], approx=True, empty="(no request lines)",
+                     note=join_notes(rel.rsplit("/", 1)[-1], span_of(ends[0] + ends[1], ctx) if n else "", "the whole file read",
+                                     ("%s: 431 Request Header Fields Too Large (a request that grew its headers, often one that loops through a proxy)" % plural(n431, "response")) if n431 else "")))
+    ctx["_rhsm_self"] = (selfr, rel, selfx)
+    if ctx.get("role") == "capsule":
+        out.append(block("requests to /rhsm from this host's own addresses", "awk '$7 ~ /^\\/rhsm/ {print $1}' %s | grep -xF -e %s | wc -l" % (sh, " -e ".join(sorted(own)[:4]) or "ADDR"),
+                         (["%s requests" % fmt_n(selfr)] + selfx) if selfr else [], [rel], approx=True,
+                         empty="(none: no /rhsm request came from %s)" % (", ".join(sorted(own)[:4]) if own else "this host's addresses (ip addr is not in this report)"),
+                         note="a Capsule passes /rhsm on to its Satellite; a request from its own address means it sent the request to itself"))
+    tops = counted(top_nr(ips, 20))
+    nets = podman_subnets(t) if ctx.get("containerized") else []       # 6.20: a container calls the Satellite from podman's own network
+    tops = [l + ("  (this host)" if l.split()[-1].lower() in own else "  (a container on this host)" if _in_nets(l.split()[-1], nets) else "") for l in tops]
+    out.append(block("top 20 client addresses", "awk '{print $1}' %s | sort | uniq -c | sort -rn | head -20" % sh, tops, [rel],
+                     approx=True, refs=raw_refs(rel, top_nr(ips, 20), exi, q=lambda k: "re:^" + re.escape(k) + " "),
+                     note=join_notes("(this host) = an address in this host's ip addr" if any(l.endswith("(this host)") for l in tops) else "",
+                                     ("(a container on this host) = an address inside a podman network of this host (%s)" % ", ".join(str(n) for n in nets[:4]))
+                                     if any(l.endswith("(a container on this host)") for l in tops) else "") or None))
+    out.append(fold(block("top 20 client addresses by minute", "awk '{print $1,$4}' %s | cut -d: -f1,2,3 | sort | uniq -c | sort -nr | head -n20" % sh,
                           counted(top_nr(iph, 20)), [rel], approx=True)))
-    out.append(block("404 responses with no referrer and no user agent (first 10)", "grep -E '^[^ ]+ [^ ]+ [^ ]+ \\[[^]]+\\] \"[^ ]+ [^ ]+[^\"]*\" 404 .*\"-\" \"-\"[[:space:]]*$' %s | head -10" % rel, scan, [rel], empty="(none)"))
+    out.append(block("404 responses with no referrer and no user agent (first 10)", "grep -E '^[^ ]+ [^ ]+ [^ ]+ \\[[^]]+\\] \"[^ ]+ [^ ]+[^\"]*\" 404 .*\"-\" \"-\"[[:space:]]*$' %s | head -10" % sh, scan, [rel],
+                     empty="(none among the %s of %s)" % (plural(n, "request"), rel.rsplit("/", 1)[-1])))
+    for b_ in out[n0:]:
+        j620_mark(b_, j)
+    return out
+
+
+# Satellite 6.20: the pulp containers write a logged record to the journal twice, first bare ('Giving up …') and then as
+# Pulp formats it ('pulp [request id]: logger:LEVEL: Giving up …'). One rule for what an error line is, used by the
+# block, the timeline row and the download failures: the formatted line counts by its own level (ERROR or CRITICAL; a
+# retry at INFO is not an error); a line without the logger counts by its text only when no formatted copy follows it.
+_PULP620_TAG = re.compile(J620_PRE + r"(pulp-(?:api|content|worker(?:-[0-9]+)?)\[[0-9]+\]): (.*)$")
+_PULP620_REQ = re.compile(r"^pulp \[[^\]]*\]:\s*")
+_PULP620_LEVEL = re.compile(r"^[\w.]+:([A-Z]+):\s*")
+_PULP_ERR = re.compile(r"\bERROR\b|\w+Error\b|Exception\b|\" 5\d\d ")
+_PULP_TB = re.compile(r"\s*(File \"|Traceback|raise |\s{2,}\S)")
+PULP_RULE_620 = ("6.20: a line counts when Pulp logged it at ERROR or CRITICAL, or it is an API answer 5xx; the bare second copy the container writes of each "
+                 "logged line, and the retries Pulp logs at INFO, are not counted")
+
+
+def pulp_copy_620(l, nxt):
+    """True when journal line l is the bare copy of the formatted Pulp line nxt (same container process, same text)."""
+    a = _PULP620_TAG.match(l)
+    if not a or a.group(2).startswith("pulp ["):
+        return False
+    b = _PULP620_TAG.match(nxt or "")
+    if not b or b.group(1) != a.group(1) or not b.group(2).startswith("pulp ["):
+        return False
+    return _PULP620_LEVEL.sub("", _PULP620_REQ.sub("", b.group(2), 1), 1).rstrip() == a.group(2).rstrip()
+
+
+def pulp_error_620(l, nxt=()):
+    """Is journal line l a Pulp error line on 6.20 (the rule above)? nxt: the lines that follow it (the next few)."""
+    m = _PULP620_TAG.match(l)
+    if not m:
+        return False
+    body = m.group(2)
+    if body.startswith("pulp ["):
+        body = _PULP620_REQ.sub("", body, 1)
+        lv = _PULP620_LEVEL.match(body)
+        if lv:
+            return lv.group(1) in ("ERROR", "CRITICAL")
+        return bool(_PULP_ERR.search(body)) and not _PULP_TB.match(body)
+    if _PULP_TB.match(body) or not _PULP_ERR.search(body):
+        return False
+    return not any(pulp_copy_620(l, n) for n in nxt)
+
+
+def _next_lines(text, le, n=3):
+    """The n lines of text after the line that ends at le."""
+    out = []
+    while le >= 0 and len(out) < n:
+        e = text.find("\n", le + 1)
+        out.append(text[le + 1:e if e >= 0 else len(text)])
+        le = e
     return out
 
 
@@ -3391,17 +5818,21 @@ def s14_pulp(t, ctx):
     if jt is None:
         out.append(block("pulpcore error messages by text", "grep -E 'pulpcore.*(ERROR|Error|Exception)' journal", missing=JOURNAL[0], learn="journal"))
     else:
-        agg, allh, ex, seen, at = {}, [], {}, {}, {}
-        rx_pre, rx_tb = re.compile(r"^.*?pulpcore-[\w@.-]+\[\d+\]:\s*"), re.compile(r"\s*(File \"|Traceback|raise |\s{2,}\S)")
+        agg, allh, ex, seen, at, cutk = {}, [], {}, {}, {}, {}
+        c620 = bool(ctx.get("containerized"))       # 6.20: the containers' tags are pulp-api, pulp-content, pulp-worker-N
+        rx_pre, rx_tb = re.compile(r"^.*?pulpcore-[\w@.-]+\[\d+\]:\s*" + (r"|^.*?pulp-(?:api|content|worker(?:-\d+)?)\[\d+\]:\s*" if c620 else "")), re.compile(r"\s*(File \"|Traceback|raise |\s{2,}\S)")
         rx_err, rx_req = re.compile(r"\bERROR\b|\w+Error\b|Exception\b|\" 5\d\d "), re.compile(r"pulp \[[^\]]*\]:\s*")
         rx_low = re.compile(r"^[\w.]+:(?:WARNING|INFO|DEBUG):")     # Pulp's own level: a warning that names a package called *-Exception is not an error
-        for i, l in enumerate(jt.split("\n")):
-            if "pulpcore" not in l:
+        jl = jt.split("\n")
+        for i, l in enumerate(jl):
+            if "pulpcore" not in l and not (c620 and "pulp-" in l):
                 continue
-            if "rror" not in l and "RROR" not in l and "xception" not in l and "\" 5" not in l:
+            if "rror" not in l and "RROR" not in l and "xception" not in l and "\" 5" not in l and not (c620 and "CRITICAL" in l):
                 continue                           # cannot match rx_err: skip the pattern work
+            if c620 and _PULP620_TAG.match(l) and not pulp_error_620(l, jl[i + 1:i + 4]):
+                continue                           # 6.20: the one rule for a Pulp error line (pulp_error_620)
             msg = rx_pre.sub("", l, 1)
-            if rx_tb.match(msg) or not rx_err.search(msg):
+            if rx_tb.match(msg) or not (rx_err.search(msg) or (c620 and _PULP620_TAG.match(l))):
                 continue
             body = rx_req.sub("", msg, 1)
             if rx_low.match(body):
@@ -3410,6 +5841,8 @@ def s14_pulp(t, ctx):
             k = _HEX_ADDR.sub("0x…", generalize_paths(squash(body)))     # 'object at 0x7f31e1eeb470' differs on every line
             agg[k] = agg.get(k, 0) + 1
             ex[k], at[k] = l, i
+            if k not in cutk and len(body) > 160:  # a message cut at squash's 160 characters is shown ending in ' …'
+                cutk[k] = cut_mark(k, body)
             seen[k] = len(allh)                    # lines are in time order: the latest position is the newest line
         order = sorted(agg, key=lambda k: seen[k], reverse=True)[:20]
         ref = ref_time(ctx)
@@ -3419,14 +5852,21 @@ def s14_pulp(t, ctx):
             w = parse_when(l[:40], ref)
             return w.strftime("%Y-%m-%d %H:%M") if w else "(no time)"
         out.append(block("pulpcore error messages by text, the 20 seen last (traceback frames left out, newest first)",
-                         "grep -E 'pulpcore.*(ERROR|Error|Exception| 5[0-9]{2} )' %s | grep -v -E ':(WARNING|INFO|DEBUG):' | tac | awk '{m=$0; sub(/^.*pulpcore[^:]*: /, \"\", m)} !(m in n) {o[++i]=$1\" \"$2\" \"$3\" \"m} {n[m]++} "
-                         "END {for (j=1; j<=20 && j<=i; j++) print o[j]}'" % jrel,
-                         ["%-16s %6d  %s" % (when(ex[k]), agg[k], k) for k in order], [jrel], approx=True, learn="journal",
-                         note=join_notes(span_of(allh, ctx), "the time is the group's newest line, the count all its lines" if order else ""), empty="(no pulpcore error lines)",
+                         # 6.20: the lines Pulp logged at ERROR or CRITICAL, and the API answers 5xx: what the block's rule counts (a bare line with no logged copy is the one thing the command leaves out)
+                         (("grep -E 'pulp-(api|content|worker)[^:]*: (pulp \\[[^]]*\\]: [^ ]+:(ERROR|CRITICAL):|.*\" 5[0-9]{2} )' %s | tac | awk '{m=$0; sub(/^.*pulp-(api|content|worker)[^:]*: (pulp \\[[^]]*\\]: *)?/, \"\", m)} !(m in n) {o[++i]=$1\" \"$2\" \"$3\" \"m} {n[m]++} "
+                          if c620 else
+                          "grep -E 'pulpcore.*(ERROR|Error|Exception| 5[0-9]{2} )' %s | grep -v -E ':(WARNING|INFO|DEBUG):' | tac | awk '{m=$0; sub(/^.*pulpcore[^:]*: /, \"\", m)} !(m in n) {o[++i]=$1\" \"$2\" \"$3\" \"m} {n[m]++} ") +
+                         "END {for (j=1; j<=20 && j<=i; j++) print o[j]}'") % jrel,
+                         ["%-16s %6d  %s" % (when(ex[k]), agg[k], cutk.get(k, k)) for k in order], [jrel], approx=True, learn="journal",
+                         note=join_notes(span_of(allh, ctx), "the time is the group's newest line, the count all its lines" if order else "",
+                                         "a text ending in '…' is longer in the log: texts are grouped by their first 160 characters" if any(cutk.get(k, k) != k for k in order) else "",
+                                         ("6.20: the lines of the pulp-api, pulp-content and pulp-worker containers, read from %s" % jrel) if c620 else "",
+                                         PULP_RULE_620[6:] if c620 else ""),
+                         empty="(no pulpcore error lines)",
                          refs=[{"rel": jrel, "line": base + at[k] + 1, "q": k} for k in order]))   # the line numbers are known here: no search afterwards
     out.insert(0, pulp_failed_block(t, ctx))
     out.append(pulp_status_block(t))
-    out.append(cat(t, "Pulp settings", ["etc/pulp/settings.py"], nocomments=True))
+    out.append(cat(t, "Pulp settings", ["etc/pulp/settings.py"] + (["sos_commands/pulpcore/dynaconf_list"] if ctx.get("containerized") else []), nocomments=True))
     return out
 
 
@@ -3487,7 +5927,7 @@ def pulp_error_text(cell):
             v = e.get("description") or ([l for l in (e.get("traceback") or "").splitlines() if l.strip()] or [""])[-1] or v
         except (ValueError, AttributeError):
             pass
-    return squash(str(v))
+    return cut_mark(squash(str(v)), str(v))
 
 
 def pulp_task_short(name):
@@ -3529,7 +5969,7 @@ def pulp_failed_block(t, ctx):
 
     def when(r, *keys):
         for k in keys:
-            w = parse_when((r.get(k) or "")[:19].replace("T", " "))
+            w = db_utc(r.get(k))
             if w:
                 return w + shift
         return None
@@ -3602,16 +6042,18 @@ def pulp_status_block(t):
         items = d.get(key)
         if isinstance(items, list):
             lines.append("%-14s %d online" % (label + "s", len(items)))
-            for w in items[:12]:
+            for w in items[:PULP_STATUS_ROWS]:
                 if isinstance(w, dict):
                     lines.append("    %-48s last heartbeat %s" % (str(w.get("name", ""))[:48], str(w.get("last_heartbeat", ""))[:19]))
+            if len(items) > PULP_STATUS_ROWS:        # never dropped without a word
+                lines.append("    … and %d more %ss not listed here (all %d are in the file)" % (len(items) - PULP_STATUS_ROWS, label, len(items)))
     for k in ("database_connection", "redis_connection"):
         v = d.get(k)
         if isinstance(v, dict):
             lines.append("%-22s connected: %s" % (k.replace("_", " "), v.get("connected")))
     st = d.get("storage")
     if isinstance(st, dict) and st.get("total"):
-        lines.append("storage                total %s · used %s · free %s" % (human(st.get("total") or 0), human(st.get("used") or 0), human(st.get("free") or 0)))
+        lines.append("storage                total %s · used %s · free %s" % (human_i(st.get("total") or 0), human_i(st.get("used") or 0), human_i(st.get("free") or 0)))
     vers = d.get("versions")
     if isinstance(vers, list):
         lines.append("versions               " + ", ".join("%s %s" % (v.get("component"), v.get("version")) for v in vers[:14] if isinstance(v, dict)))
@@ -3621,7 +6063,7 @@ def pulp_status_block(t):
 def s15_candlepin(t, ctx):
     out = []
     for name, cands in (("candlepin.log", ["var/log/candlepin/candlepin.log"]), ("error.log", ["var/log/candlepin/error.log"])):
-        text, rel = t.read(cands, tail=True, limit=LOG_READ)
+        text, rel, j = sat_read(t, ctx, "candlepin" if name == "candlepin.log" else "cp_error", cands)      # 6.20: the candlepin unit's journal lines
         if text is None:
             out.append(block("%s: ERROR lines by message (newest first)" % name, "grep -F ERROR var/log/candlepin/%s" % name, missing=cands[0], learn="candlepin-log"))
             continue
@@ -3632,15 +6074,19 @@ def s15_candlepin(t, ctx):
             items.append(((mm.group(1)[:16] if mm else ""), clean(("%-5s %s" % (mm.group(2), mm.group(3))) if mm else l, LINE_MAX), (rel, l)))
         glines, gpairs, gex = recent_groups(items, ALL_LINES)
         out.append(block("%s: ERROR lines by message (newest first)" % name,
-                         "grep -F ERROR %s | sed -E 's/ \\[[^]]*\\]//g; s/ [a-z.]+[A-Za-z]+ - / /' | awk '{t=$1\" \"substr($2,1,5); $1=$2=\"\"; n[$0]++; l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r" % rel,
+                         "grep -F ERROR %s | sed -E 's/ \\[[^]]*\\]//g; s/ [a-z.]+[A-Za-z]+ - / /' | awk '{t=$1\" \"substr($2,1,5); $1=$2=\"\"; n[$0]++; l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r" % (j["shown"] if j else rel),
                          glines, [rel], approx=True, learn="candlepin-log",
-                         note=join_notes(plural(len(errs), "ERROR line") if errs else "", span_of(errs, ctx), GROUP_NOTE if glines else ""), empty="(no ERROR lines)",
+                         note=join_notes(plural(len(errs), "ERROR line") if errs else "0 ERROR lines" if j else read_note(t, rel, text, ctx, zero="0 ERROR lines"),
+                                         span_of(errs, ctx), current_only(t, rel), GROUP_NOTE if glines else ""),
+                         empty="(no ERROR lines%s)" % ("; " + current_only(t, rel) if current_only(t, rel) else ""),
                          refs=raw_refs(rel, gpairs, gex)))
-    text, rel = t.read(["var/log/candlepin/candlepin.log"], tail=True, limit=LOG_READ)
+        j620_mark(out[-1], j)
+    text, rel, j = sat_read(t, ctx, "candlepin", ["var/log/candlepin/candlepin.log"])
     if text is not None:
-        ccopies, cleft = read_copies(t, "var/log/candlepin/*", rel)
+        ccopies, cleft = read_copies(t, "var/log/candlepin/*", rel) if j is None else ([(rel, text)], [])
         csrc = [r for r, _ in ccopies]
         zg = "zgrep" if any(COMPRESSED.search(r) for r in csrc) else "grep"
+        call = j["shown"] if j else "var/log/candlepin/*"
         import heapq
         top_ans, top_any, sca, seen, reqs, seq = [], [], [], {}, {}, 0
         rx_time, rx_sca = re.compile(r"\btime=(\d+)"), re.compile(r"content access mode|simple content access|entitlement mode", re.I)
@@ -3684,10 +6130,11 @@ def s15_candlepin(t, ctx):
             return "%7s ms  %-16s  %s%s" % (fmt_n(ms), ("%s %s" % mw.groups()) if mw else "", clean(what, 140), ("  → %s" % ms_.group(1)) if ms_ else "")
         paired = sum(1 for _, l, _ in tm[:20] if _CP_REQ.search(l) and _CP_REQ.search(l).group(1) in reqs)
         out.append(block("slowest Candlepin requests, top 20, with what was asked",
-                         "%s -h '%stime=' var/log/candlepin/* | awk -F'time=' '{print $NF+0, $0}' | sort -nr | head -20   # + the 'Request: verb=' line with the same req=" % (zg, "Response: .*" if answers else ""),
+                         "%s -h '%stime=' %s | awk -F'time=' '{print $NF+0, $0}' | sort -nr | head -20   # + the 'Request: verb=' line with the same req=" % (zg, "Response: .*" if answers else "", call),
                          [slow_line(ms, l) for ms, l, _ in tm[:20]], csrc, approx=True, empty="(no time= fields)",
                          note=join_notes(copies_note(ccopies, cleft), ("each answer is matched to its request by their req= id" + ("" if paired == min(20, len(tm)) else " · %d of %d found" % (paired, min(20, len(tm))))) if tm else ""),
                          refs=[None if COMPRESSED.search(r) else {"rel": r, "raw": l, "q": ""} for ms, l, r in tm[:20]]))
+        j620_mark(out[-1], j)
         out[-1]["show"] = 5               # the five slowest; the other fifteen open under them
         newest = {}
         for k, when, l, r in sca:
@@ -3695,15 +6142,16 @@ def s15_candlepin(t, ctx):
                 newest[k] = (when, l, r)
         corder = sorted(newest, key=lambda k: newest[k][0], reverse=True)[:ALL_LINES]
         out.append(block("content access mode messages, each once (newest first)",
-                         "%s -h -iE 'content access mode|simple content access|entitlement mode' var/log/candlepin/* | sed -E 's/ \\[[^]]*\\]//g; s/ [a-z.]+[A-Za-z]+ - / /' | "
-                         "awk '{t=$1\" \"substr($2,1,5); $1=$2=\"\"; n[$0]++; if (t > l[$0]) l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r" % zg,
+                         ("%s -h -iE 'content access mode|simple content access|entitlement mode' %s | sed -E 's/ \\[[^]]*\\]//g; s/ [a-z.]+[A-Za-z]+ - / /' | "
+                          "awk '{t=$1\" \"substr($2,1,5); $1=$2=\"\"; n[$0]++; if (t > l[$0]) l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r") % (zg, call),
                          ["%-16s %6d  %s" % (newest[k][0] or "(no time)", seen[k], k) for k in corder], csrc, approx=True, empty="(none)",
                          note=join_notes(plural(len(sca), "line") if sca else "", "the time is the message's newest line, the count all its lines" if sca else "", copies_note(ccopies, cleft)),
                          refs=[None if COMPRESSED.search(newest[k][2]) else {"rel": newest[k][2], "raw": newest[k][1], "q": ""} for k in corder]))
+        j620_mark(out[-1], j)
     dus = t.glob("sos_commands/candlepin/du_*")
     if dus:
         out.append(cat(t, "Candlepin storage (du)", dus[:1]))
-    ctx_, crel = t.read(["var/log/candlepin/candlepin.log"], tail=True, limit=LOG_READ)
+    ctx_, crel, j = sat_read(t, ctx, "candlepin", ["var/log/candlepin/candlepin.log"])
     if ctx_ is not None:
         cl_ = ctx_.splitlines()
         hits_ = [i for i, l in enumerate(cl_) if "Updated" in l]
@@ -3715,12 +6163,12 @@ def s15_candlepin(t, ctx):
                 up.append(cl_[i - 1])
             up.append(cl_[i])
             prev = i
-        out.append(fold(block("candlepin.log: 'Updated' lines, each with the line before it", "grep -F -B1 Updated %s" % crel + (" | tail -%d" % ALL_LINES if len(up) > ALL_LINES else ""), up[-ALL_LINES:], [crel],
-                              note=join_notes(plural(len(hits_), "'Updated' line") if hits_ else "", ("the last %d lines shown" % ALL_LINES) if len(up) > ALL_LINES else ""),
-                              empty="(no 'Updated' line)")))
-    et, erel = t.read(["var/log/candlepin/error.log"], tail=True, limit=LOG_READ)
+        out.append(j620_mark(fold(block("candlepin.log: 'Updated' lines, each with the line before it", "grep -F -B1 Updated %s" % (j["shown"] if j else crel) + (" | tail -%d" % ALL_LINES if len(up) > ALL_LINES else ""), up[-ALL_LINES:], [crel],
+                                        note=join_notes(plural(len(hits_), "'Updated' line") if hits_ else "", ("the last %d lines shown" % ALL_LINES) if len(up) > ALL_LINES else ""),
+                                        empty="(%s)" % ("no 'Updated' line" if j else read_note(t, crel, "\n".join(cl_), ctx, zero="no 'Updated' line")))), j))
+    et, erel, j = sat_read(t, ctx, "cp_error", ["var/log/candlepin/error.log"])
     if et is not None:
-        out.append(fold(block("last 30 lines of Candlepin error.log", "tail -30 %s" % erel, et.splitlines()[-30:], [erel], empty="(empty file)")))
+        out.append(j620_mark(fold(block("last 30 lines of Candlepin error.log", "tail -30 %s" % (j["shown"] if j else erel), et.splitlines()[-30:], [erel], empty="(no ERROR-level record)" if j else "(empty file)")), j))
     return out
 
 
@@ -3731,27 +6179,40 @@ def s16_rhsm(t, ctx):
         out.append(block("rhsm.log ERROR / WARNING by source", "grep -E '\\[(ERROR|WARNING)\\]' var/log/rhsm/rhsm.log", missing="var/log/rhsm/rhsm.log", learn="rhsm.log"))
     else:
         allh, qk, items = [], {}, []
-        for l in text.splitlines():
-            # "[WARNING] dnf:17590:MainThread @logutil.py:175 - ..."  /  "[ERROR] @virt.py:416 - ..." (virt-who has no process field)
-            m = RHSM_LINE.match(l)
-            if m:
-                allh.append(l)
-                proc = m.group(2) or ("virt-who" if re.match(r"virt|executor|manager", m.group(3) or "") else "?")
-                k = "%-7s %-24s %s" % (m.group(1), proc, generalize_paths(squash(m.group(4)))[:100])
-                qk[k] = squash(m.group(4))[:100]
-                mt = _PROD_TIME.match(l)
-                items.append((("%s %s" % mt.groups()) if mt else "", k, (rel, l)))
+        rchunks, _, rcov = read_log_family(t, [rel], ctx)          # rhsm.log and rhsm.log-20261025(.gz)
+        for r_, tx in reversed(rchunks):                        # oldest copy first
+            for l in tx.splitlines():
+                # "[WARNING] dnf:17590:MainThread @logutil.py:175 - ..."  /  "[ERROR] @virt.py:416 - ..." (virt-who has no process field)
+                m = RHSM_LINE.match(l)
+                if m:
+                    allh.append(l)
+                    proc = m.group(2) or ("virt-who" if re.match(r"virt|executor|manager", m.group(3) or "") else "?")
+                    k = "%-7s %-24s %s" % (m.group(1), proc, generalize_paths(squash(m.group(4)))[:100])
+                    qk[k] = squash(m.group(4))[:100]
+                    mt = _PROD_TIME.match(l)
+                    items.append((("%s %s" % mt.groups()) if mt else "", k, (r_, l)))
+        rsrc = [r for r, _ in rchunks] or [rel]
         glines, gpairs, gex = recent_groups(items, ALL_LINES)
+        # an empty block says what was read: how many lines of rhsm.log, from when to when
+        tl = text.splitlines()
+        rspan = span_of(tl, ctx)
+        nall = sum(tx.count("\n") + (1 if tx and not tx.endswith("\n") else 0) for _, tx in rchunks) if rchunks else len(tl)
+        void = "rhsm.log is in the report and empty (0 lines)"
+        read1 = lambda what: join_notes("0 of %s in rhsm.log%s" % (plural(len(tl), "line"), what), rspan) if tl else void
         out.append(fold(block("rhsm.log ERROR / WARNING by process and text, newest first (subscription-manager, rhsmcertd, virt-who…)",
-                         "grep -E '\\[(ERROR|WARNING)\\]' %s | sed -E 's/:[0-9]+ @/ @/' | awk '{t=$1\" \"substr($2,1,5); $1=$2=\"\"; n[$0]++; l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r" % rel,
-                         glines, [rel], approx=True, learn="rhsm.log", note=join_notes(plural(len(allh), "line") if allh else "", span_of(allh, ctx), GROUP_NOTE if glines else ""), empty="(no ERROR/WARNING lines)",
-                         refs=raw_refs(rel, gpairs, gex, q=lambda k: qk.get(k, "")))))
+                         "%s -hE '\\[(ERROR|WARNING)\\]' %s | sed -E 's/:[0-9]+ @/ @/' | awk '{t=$1\" \"substr($2,1,5); $1=$2=\"\"; n[$0]++; l[$0]=t} END {for (m in n) print l[m], n[m], m}' | sort -r"
+                         % (("zgrep", rel + "*") if len(rsrc) > 1 else ("grep", rel)),
+                         glines, rsrc, approx=True, learn="rhsm.log",
+                         note=join_notes(plural(len(allh), "line") if allh else "", span_of(allh, ctx), GROUP_NOTE if glines else "", ("read " + rcov) if len(rsrc) > 1 else ""),
+                         empty=join_notes("0 of %s in rhsm.log%s with [ERROR] or [WARNING]" % (plural(nall, "line"), (" and its %s" % plural(len(rsrc) - 1, "rotated copy", "rotated copies")) if len(rsrc) > 1 else ""),
+                                          span_parts([tx.splitlines() for _, tx in rchunks], ctx) if rchunks else rspan) if nall else void,
+                         refs=raw_refs(None, gpairs, gex, q=lambda k: qk.get(k, "")))))
         for word in ("ERROR", "WARNING"):
             wl = [l for l in text.splitlines() if word in l]
             runs = collapse_repeats(wl[::-1])           # the same line over and over is one line with its count
             if len(runs) == len(wl):                    # nothing repeats: the lines as the log wrote them
                 out.append(block("rhsm.log lines with %s (newest first)" % word, "grep -F %s %s | tac" % (word, rel), wl[::-1][:ALL_LINES], [rel], learn="rhsm.log",
-                                 note=join_notes(plural(len(wl), "line"), span_of(wl, ctx), upto(wl)[1]), empty="(0 lines)"))
+                                 note=join_notes(plural(len(wl), "line"), span_of(wl, ctx), upto(wl)[1]) if wl else read1(" with %s" % word), empty="(0 lines)"))
                 continue
             out.append(block("rhsm.log lines with %s (newest first, repeats of a line on one line)" % word,
                              "grep -F %s %s | tac | sed -E 's/^(\\S+ [0-9:]{5})\\S* /\\1 /' | uniq -c -f2" % (word, rel),
@@ -3760,7 +6221,7 @@ def s16_rhsm(t, ctx):
                              refs=[{"rel": rel, "raw": r[4], "q": ""} for r in runs[:ALL_LINES]]))
         dup = sorted(set(m.group(1) for m in re.finditer(r"'([^']*)' is assigned to 2 different systems", text)))
         out.append(block("hypervisors reported as assigned to 2 different systems", "grep -o \"'[^']*' is assigned to 2 different systems\" %s | cut -d\"'\" -f2 | sort -u" % rel,
-                         dup, [rel], note=plural(len(dup), "hypervisor"), empty="(0 hypervisors)"))
+                         dup, [rel], note=plural(len(dup), "hypervisor") if dup else join_notes("0 hypervisors", ("read %s of rhsm.log" % plural(len(tl), "line")) if tl else void, rspan), empty="(0 hypervisors)"))
         h2g = [l for l in text.splitlines() if "Sending updated Host-to-guest" in l]
         runs = []                                   # newest first; reports in a row with the same text are one line
         for l in h2g[::-1]:
@@ -3774,10 +6235,11 @@ def s16_rhsm(t, ctx):
                          "grep -F 'Sending updated Host-to-guest' %s | tac | sed -E 's/^(\\S+ [0-9:]{5})\\S* .* - /\\1 /' | uniq -c -f2" % rel,
                          ["%-16s %6s  %-22s %s" % (a, "×%d" % n, ("since %s" % b) if n > 1 else "", msg) for a, b, n, msg in runs[:ALL_LINES]], [rel], approx=True,
                          note=join_notes("%s on %s" % (plural(len(h2g), "report"), plural(len(runs), "line")), span_of(h2g, ctx), upto(runs)[1]) if h2g else "",
-                         empty="(no 'Sending updated Host-to-guest' lines in rhsm.log)"))
+                         empty=read1(" with 'Sending updated Host-to-guest'")))
     ut, urel = t.read(UNITS)
     if ut is not None:
-        out.append(block("virt-who unit", "grep virt-who %s | sed -E 's/^\\W+//'" % urel, [re.sub(r"^\W+", "", l) for l in ut.splitlines() if "virt-who" in l], [urel], empty="(no virt-who unit)"))
+        out.append(block("virt-who unit", "grep virt-who %s | sed -E 's/^\\W+//'" % urel, [re.sub(r"^\W+", "", l) for l in ut.splitlines() if "virt-who" in l], [urel],
+                         empty="(no virt-who unit in the %s of %s)" % (plural(nlines(ut), "line"), urel)))
     confs = [n for n in t.listdir("etc/virt-who.d") if n.endswith(".conf")]
     vd = t.listdir("etc/virt-who.d")
     if vd:
@@ -3821,7 +6283,7 @@ def s16_rhsm(t, ctx):
                 ip = l.split(" ", 1)[0]
                 vh[ip] = vh.get(ip, 0) + 1
         out.append(fold(block("hosts that send virt-who reports (web server log)", "grep -F 'cmd=virt-who' %s | awk '{print $1}' | sort | uniq -c | sort -rn" % arel,
-                              counted(top(vh, 20)), [arel], approx=True, empty="(no request with cmd=virt-who)")))
+                              counted(top(vh, 20)), [arel], approx=True, empty="(%s)" % read_note(t, arel, at, None, zero="no request with cmd=virt-who"))))
     if not (ctx.get("rhel_major") or 0) >= 8 or t.exists("etc/sysconfig/virt-who"):   # RHEL 8+ uses etc/virt-who.conf and etc/virt-who.d/
         out.append(cat(t, "/etc/sysconfig/virt-who", ["etc/sysconfig/virt-who"], nocomments=True))
     return out
@@ -3833,24 +6295,32 @@ TUNING_SATCAP = "installer tuning profile, installer answers, configured vs runn
 def s17_tuning(t, ctx):
     # on a plain host with none of the installer's files, the three blocks that read them would only say 'not collected'
     plain = ctx.get("role") not in ("satellite", "capsule") and not t.exists("etc/foreman-installer")
-    out = [] if plain else [
+    c620 = bool(ctx.get("containerized")) and t.first(SCENARIO + ANSWERS) is None        # 6.20: no installer files; foremanctl sizes the containers
+    out = [] if plain else tuning_blocks_620(t, ctx) if c620 else [
         cat(t, "installer tuning profile", SCENARIO, keep=r"tuning|answer_file"),
         cat(t, "installer answers: workers, puma, connections, memory", ANSWERS,
             keep=r"tuning|puma|worker|max_connections|shared_buffers|work_mem|java_opts|Xmx|pool|keepalive|timeout|cache")]
-    text, rel = t.read(PG_CONF)
+    text, rel = t.read(PG_CONF + (PG_CONF_620 if ctx.get("containerized") else []))
     if text is not None:
         out.append(block("PostgreSQL memory and connection settings", "grep -E '^\\s*(max_connections|shared_buffers|work_mem|effective_cache_size|maintenance_work_mem|autovacuum\\w*|checkpoint\\w*)\\s*=' %s" % rel,
                          [l for l in text.splitlines() if re.match(r"^\s*(max_connections|shared_buffers|work_mem|effective_cache_size|maintenance_work_mem|autovacuum\w*|checkpoint\w*)\s*=", l)], [rel], empty="(defaults: none set)"))
+        if c620:
+            pg_env_620(t, out[-1], text, rel)
     rows, prel, _ = _ps_rows(t)
     if rows is not None:
         java = []
         for c in rows:
             if "java" in c[10] or "tomcat" in c[10]:
-                java += ["%-10s %s" % (c[0], " ".join(re.findall(r"-Xm[sx]\S+", c[10])) or "(no -Xms/-Xmx)")]
+                # 6.20: the first column of ps is the number of the user inside the candlepin container: said, not printed bare
+                who = ("java, pid %s (user %s inside its container)" % (c[1], c[0])) if c620 and c[0].isdigit() else c[0]
+                java += [("%s  %s" if c620 and c[0].isdigit() else "%-10s %s") % (who, " ".join(re.findall(r"-Xm[sx]\S+", c[10])) or "(no -Xms/-Xmx)")]
         tc, tcrel = t.read(["etc/tomcat/tomcat.conf"], limit=256 * 1024)
         jo = ["%-26s %s" % (tcrel, l.strip()) for l in (tc or "").splitlines() if "JAVA_OPTS" in l]
-        out.append(block("Tomcat / Java heap: JAVA_OPTS in tomcat.conf, and -Xms / -Xmx of the running process", "grep -sF JAVA_OPTS etc/tomcat/tomcat.conf; grep -oE -- '-Xm[sx][^ ]+' %s" % prel,
-                         jo + java, [x for x in (tcrel, prel) if x], approx=True, empty="(no JAVA_OPTS line and no java process)"))
+        out.append(block("Tomcat / Java heap: JAVA_OPTS in tomcat.conf, and -Xms / -Xmx of the running process",
+                         ("grep -oE -- '-Xm[sx][^ ]+' %s" if c620 and tc is None else "grep -sF JAVA_OPTS etc/tomcat/tomcat.conf; grep -oE -- '-Xm[sx][^ ]+' %s") % prel,
+                         jo + java, [x for x in (tcrel, prel) if x], approx=True, empty="(no JAVA_OPTS line and no java process)",
+                         note="6.20: Tomcat runs inside the candlepin container and sos does not collect its tomcat.conf: the heap is read from the java process in ps"
+                              if c620 and tc is None else None))
     hits, srcs = [], []
     for r in sorted(set(t.glob("etc/httpd/conf*/*.conf") + t.glob("etc/httpd/conf.modules.d/*.conf") + t.glob("etc/httpd/conf.d/*/*.conf"))):
         tx, _ = t.read([r], limit=256 * 1024)
@@ -3859,12 +6329,13 @@ def s17_tuning(t, ctx):
                 hits.append("%-46s %s" % (r, l.strip()))
                 srcs.append(r)
     hglobs = [g for g in ("etc/httpd/conf*/*.conf", "etc/httpd/conf.d/*/*.conf") if t.glob(g)]
-    hcmd = ("grep -sE '^\\s*(MaxRequestWorkers|ServerLimit|KeepAlive|MaxKeepAliveRequests|Timeout|ProxyTimeout)' %s" % " ".join(hglobs)) if hglobs else \
+    hcmd = ("grep -sE '^\\s*(MaxRequestWorkers|ServerLimit|ThreadsPerChild|MaxClients|KeepAlive\\w*|MaxKeepAliveRequests|Timeout|ProxyTimeout|PassengerMinInstances)\\b' %s" % " ".join(hglobs)) if hglobs else \
         "find etc -path 'etc/httpd/*.conf'"          # no httpd configuration in the report: the command lists none
     out.append(block("httpd limits", hcmd, hits, sorted(set(srcs)),
                      approx=True, empty="(none set: httpd defaults)"))
     lim, lsrc = [], []
-    for r in t.glob("etc/systemd/system/*.service.d/*.conf"):
+    dropins = sorted(t.glob("etc/systemd/system/*.service.d/*.conf"))
+    for r in dropins:
         tx, _ = t.read([r], limit=64 * 1024)
         for l in (tx or "").splitlines():
             if re.match(r"^\s*Limit\w+\s*=", l):
@@ -3873,13 +6344,41 @@ def s17_tuning(t, ctx):
     out.append(block("service limits set in systemd drop-ins (LimitNOFILE and others)",
                      "grep -sE '^\\s*Limit[A-Za-z]+ *=' etc/systemd/system/*.service.d/*.conf" if t.glob("etc/systemd/system/*.service.d/*.conf")
                      else "find etc -path 'etc/systemd/system/*.service.d/*.conf'",
-                     lim, sorted(set(lsrc)), approx=True, empty="(none set)"))
+                     lim, sorted(set(lsrc)), approx=True,
+                     empty="(none set: %s)" % (("no Limit line in the %s: %s%s" % (plural(len(dropins), "drop-in file"), ", ".join(dropins[:4]), " and %d more" % (len(dropins) - 4) if len(dropins) > 4 else ""))
+                                               if dropins else "no etc/systemd/system/*.service.d/*.conf file is in this report")))
     if not plain:
-        out.append(configured_vs_running(t))
-    out.append(cat(t, "sysctl settings changed in /etc", ["etc/sysctl.conf"], nocomments=True))
+        out.append(configured_vs_running_620(t) if c620 else configured_vs_running(t))
+    out.append(sysctl_block(t))
     if plain:
         out.append(block(TUNING_SATCAP, "ls -d etc/foreman-installer 2>/dev/null", [], empty="(only on a Satellite or Capsule; this host is a plain RHEL host)"))
     return out
+
+
+def sysctl_block(t):
+    """The settings of etc/sysctl.conf and etc/sysctl.d/*.conf (comment and blank lines left out), each with its file."""
+    title = "sysctl settings changed in /etc"
+    files = [f for f in ["etc/sysctl.conf"] + sorted(t.glob("etc/sysctl.d/*.conf")) if t.exists(f) and os.path.isfile(os.path.join(t.root, f))]
+    cmd = "grep -sHvE '^\\s*(#|;|$)' etc/sysctl.conf etc/sysctl.d/*.conf"
+    if not files:
+        return block(title, cmd, missing=["etc/sysctl.conf", "etc/sysctl.d/*.conf"])
+    lines, refs, nall, seen = [], [], 0, set()
+    for f in files:
+        tx, _ = t.read([f], limit=1024 * 1024)
+        real = os.path.realpath(os.path.join(t.root, f))
+        dup = real in seen                     # etc/sysctl.d/99-sysctl.conf is a link to etc/sysctl.conf: its lines are listed once
+        seen.add(real)
+        for n, l in enumerate((tx or "").splitlines(), 1):
+            nall += 0 if dup else 1
+            if not dup and l.strip() and not re.match(r"^\s*[#;]", l):
+                lines.append("%s:%s" % (f, l))
+                refs.append({"rel": f, "line": n, "q": ""})
+    links = len(files) - len(seen)
+    read = "%s read%s: %s%s" % (plural(len(files), "file"), (" (%s to another of them, listed once)" % plural(links, "a link", "links")) if links else "",
+                               ", ".join(files[:8]), " and %d more" % (len(files) - 8) if len(files) > 8 else "")
+    return block(title, cmd, lines[:ALL_LINES], files, approx=True, refs=refs[:ALL_LINES],
+                 note=join_notes(plural(len(lines), "setting"), read, upto(lines)[1]) if lines else None,
+                 empty="(no setting in %s: %s, all comments or blank · %s)" % (plural(len(files), "file"), plural(nall, "line"), read))
 
 
 def configured_vs_running(t):
@@ -3893,7 +6392,10 @@ def configured_vs_running(t):
     if conf is None and ans is None:            # no Satellite or Capsule configuration in this report
         return block("configured vs running (configuration files, and processes in ps)", "cat %s" % SCENARIO[0], missing=SCENARIO + ANSWERS)
     def ans_val(rx):
-        m = re.search(rx, ans or "", re.M)
+        # the value on the key's own line only: a key with nothing after it must not take the next line's key
+        m = re.search(rx.replace(r":\s*(\S+)", r":[ \t]*(\S*)"), ans or "", re.M)
+        if m and not m.group(1):
+            return "(key with no value)"
         return m.group(1).strip().strip("'\"") if m else None
     def count(rx):
         return sum(1 for c in (ps or []) if re.search(rx, c[10])) if ps is not None else None
@@ -3920,19 +6422,20 @@ def configured_vs_running(t):
     mc = re.search(r"^\s*max_connections\s*=\s*(\d+)", pg or "", re.M)
     if prel:
         srcs.append(prel)
-    pgc = count(r"^postgres: ")
-    rows.append("%-34s %-28s %s" % ("PostgreSQL connections", ("max_connections = %s" % mc.group(1)) if mc else "(default)", "%d backends" % pgc if pgc is not None else ""))
+    rows.append(("%-34s %-28s %s" % ("PostgreSQL connections", ("max_connections = %s" % mc.group(1)) if mc else "(default)", pg_running(ps))).rstrip())
     confs = [x for x in (crel, arel, prel) if x]
     cmd = ("grep -E 'tuning|puma|worker_count|max_connections' %s" % " ".join(confs)) if confs else ""
     if psrel:
         cmd += "; " if cmd else ""
-        cmd += "grep -oE 'puma: cluster worker|pulpcore-(worker|api|content)|sidekiq|postgres: ' %s | sort | uniq -c" % psrel
+        cmd += "grep -oE 'puma: cluster worker|pulpcore-(worker|api|content)|sidekiq' %s | sort | uniq -c; grep -cE '%s' %s" % (psrel, PG_CLIENT_CMD, psrel)
     return block("configured vs running (configuration files, and processes in ps)", cmd, rows, srcs, approx=True,
-                 note="ps is a single moment: processes counted at collection")
+                 note=join_notes("ps is a single moment: processes counted at collection", PG_RUNNING_NOTE if ps is not None else ""))
 
 
 def s18_cron(t, ctx):
     out = [cat(t, "/etc/crontab", ["etc/crontab"], nocomments=True)]
+    if ctx.get("containerized"):
+        out.append(recurring_timers_block(t, ctx))
     files = t.listdir("etc/cron.d")
     lines = []
     for n in files:
@@ -3970,6 +6473,38 @@ def s18_cron(t, ctx):
 LEAPP_LOG_BLOCKS = 9          # the Leapp report (5), the two variables in the upgrade log, its ERROR lines and its last 40 lines
 
 
+def leapp_failed(t):
+    """(True, first line that says so) when the last Leapp run ended with an error: an ERROR line or 'failed with exit'
+    in leapp-upgrade.log or leapp-preupgrade.log, or an (error) entry in the report. (False, '') otherwise."""
+    for rel in ("var/log/leapp/leapp-upgrade.log", "var/log/leapp/leapp-preupgrade.log"):
+        text, r = t.read([rel], tail=True, limit=LOG_READ)
+        for l in (text or "").splitlines():
+            lv = re.match(r"^\S+ \S+ ([A-Z]+)\b", l)        # the line's own level: a DEBUG line quoting a failed probe is not an error
+            lv = lv.group(1) if lv else ""
+            if lv in ("ERROR", "CRITICAL") or (not lv and re.search(r"\bERROR\b", l)) or ("failed with exit" in l and lv not in ("DEBUG", "INFO")):
+                return True, "%s: %s" % (r, l.strip()[:200])
+    rt, rr = t.read(["var/log/leapp/leapp-report.txt"])
+    for l in (rt or "").splitlines():
+        if "(error)" in l:
+            return True, "%s: %s" % (rr, l.strip()[:200])
+    return False, ""
+
+
+def overlay_block(t, ctx):
+    """The overlay mounts Leapp cares about. On 6.20 the running containers each have an overlay and a shm mount under
+    /var/lib/containers/storage: those are podman's, not what this block is for, and are counted, not listed."""
+    mt, mrel = t.read(["mount", "sos_commands/filesys/mount_-l"])
+    ov = [l for l in (mt or "").splitlines() if "overlay" in l]
+    if not ctx.get("containerized"):
+        return block("overlay filesystems (mount)", "grep overlay %s" % (mrel or "mount"), ov, [mrel] if mrel else [],
+                     missing=None if mt is not None else "mount", empty="(no overlay line in the %s of %s)" % (plural(nlines(mt or ""), "line"), mrel or "mount"))
+    pod = [l for l in ov if "/var/lib/containers/storage/" in l]
+    rest = [l for l in ov if "/var/lib/containers/storage/" not in l]
+    say = "%s of the running containers under /var/lib/containers/storage left out (podman's own: an overlay and a shm mount per container)" % plural(len(pod), "mount") if pod else ""
+    return block("overlay filesystems (mount)", "grep overlay %s | grep -v /var/lib/containers/storage/" % (mrel or "mount"), rest, [mrel] if mrel else [],
+                 missing=None if mt is not None else "mount", note=say if rest else None, empty="(none%s)" % ((" · " + say) if say else ""))
+
+
 def s19_leapp(t, ctx):
     """One block per check, in the order an upgrade is looked at: packages, the boot loader, the Leapp report, the Leapp log."""
     out = []
@@ -3978,7 +6513,8 @@ def s19_leapp(t, ctx):
         if rp is None:
             out.append(block(title, "grep %s installed-rpms | sort" % word, missing="installed-rpms"))
         else:
-            out.append(block(title, "grep %s %s | sort" % (word, rprel), sorted(l for l in rp.splitlines() if word in l), [rprel], empty="(none installed)"))
+            out.append(block(title, "grep %s %s | sort" % (word, rprel), sorted(l for l in rp.splitlines() if word in l), [rprel],
+                             empty="(none installed: 0 of the %s of %s contain %s)" % (plural(nlines(rp), "line"), rprel, word)))
     # /boot as the host listed it when sos ran (owners, sizes and dates of the host); the report's own boot/ folder holds
     # only the few files sos copied, with the owner and dates of whoever extracted it
     bt, brel = t.read(["sos_commands/boot/ls_-lanR_.boot", "sos_commands/boot/ls_-alZR_.boot", "sos_commands/boot/ls_-lanR_boot", "sos_commands/boot/ls_-alZR_boot"])
@@ -4009,16 +6545,16 @@ def s19_leapp(t, ctx):
             glines += ["%s:%s" % (r, l) for l in hit]
     gfiles = ([grel] if grel else []) + (["boot/loader/entries/*.conf"] if ents else [])
     out.append(block("upgrade entry in the grub menu", "grep upgrade %s" % (" ".join(gfiles) or gcands[0]) if len(gfiles) < 2 else "grep -H upgrade %s" % " ".join(gfiles),
-                     glines, gsrc, approx=len(gfiles) > 1, missing=None if gfiles else gcands, empty="(no line with upgrade)"))
+                     glines, gsrc, approx=len(gfiles) > 1, missing=None if gfiles else gcands,
+                     empty="(no line with upgrade · read: %s)" % join_notes(("%s (%s)" % (grel, plural(nlines(gc or ""), "line"))) if grel else "",
+                                                                            ("%s in boot/loader/entries" % plural(len(ents), "menu entry file")) if ents else "").replace(" · ", " and ")))
     rt, rrel = t.read(["var/log/leapp/leapp-report.txt"])
     rl = (rt or "").splitlines()
     if rt is None and not t.glob("var/log/leapp/*") and not t.exists("var/log/leapp"):
         # Leapp never ran here: one line in place of the blocks that would each say 'not collected'
-        mt, mrel = t.read(["mount", "sos_commands/filesys/mount_-l"])
-        out.append(block("overlay filesystems (mount)", "grep overlay %s" % (mrel or "mount"), [l for l in (mt or "").splitlines() if "overlay" in l], [mrel] if mrel else [],
-                         missing=None if mt is not None else "mount", empty="(none)"))
+        out.append(overlay_block(t, ctx))
         out.append(block("Leapp report and logs", "ls -d var/log/leapp 2>/dev/null", [], learn="leapp",
-                         empty="(Leapp has not run on this host: var/log/leapp is not in this report · the %d blocks about them are left out)" % LEAPP_LOG_BLOCKS))
+                         empty="(Leapp has not run on this host: var/log/leapp is not in this report · the %d blocks about the Leapp report and its logs are left out)" % LEAPP_LOG_BLOCKS))
         return out
 
     def report_block(title, cmd, lines, **kw):
@@ -4039,7 +6575,9 @@ def s19_leapp(t, ctx):
     out.append(report_block("Leapp report: inhibitor lines and the line after each", "grep inhibitor -A1 %s", grep_context(rl, lambda l: "inhibitor" in l, after=1), empty="(no inhibitor)"))
     out.append(fold(report_block("Leapp report: full text of each inhibitor", "awk '/.*inhibitor.*/,/^---/' %s", ranges(r"inhibitor"), empty="(no inhibitor)")))
     out.append(report_block("Leapp report: (error) lines and the line after each", "grep '(error)' -A1 %s", grep_context(rl, lambda l: "(error)" in l, after=1), empty="(no (error) entry)"))
-    out.append(fold(report_block("Leapp report: full text of each (error) entry", "awk '/.*\\(error\\).*/,/^---/' %s", ranges(r"\(error\)"), empty="(no (error) entry)")))
+    eb = report_block("Leapp report: full text of each (error) entry", "awk '/.*\\(error\\).*/,/^---/' %s", ranges(r"\(error\)"), empty="(no (error) entry)")
+    # when the run failed, the (error) entries say why: shown open, not folded behind the log tail
+    out.append(eb if leapp_failed(t)[0] else fold(eb))
     out.append(report_block("Leapp report: 'failed with exit'", "grep 'failed with exit' %s", [l for l in rl if "failed with exit" in l], empty="(none)"))
     ut, urel = t.read(["var/log/leapp/leapp-upgrade.log"], tail=True, limit=LOG_READ)
     for title, var in (("Leapp: LEAPP_UNSUPPORTED", "LEAPP_UNSUPPORTED"), ("Leapp: target release (LEAPP_UPGRADE_PATH_TARGET_RELEASE)", "LEAPP_UPGRADE_PATH_TARGET_RELEASE")):
@@ -4049,9 +6587,7 @@ def s19_leapp(t, ctx):
             continue
         vals = sorted(set(m.group(0).split()[0].replace("',", "") for m in re.finditer(var + r".*", ut)))
         out.append(block(title, cmd % urel, vals, [urel], empty="(not in the Leapp log)"))
-    mt, mrel = t.read(["mount", "sos_commands/filesys/mount_-l"])
-    out.append(block("overlay filesystems (mount)", "grep overlay %s" % (mrel or "mount"), [l for l in (mt or "").splitlines() if "overlay" in l], [mrel] if mrel else [],
-                     missing=None if mt is not None else "mount", empty="(none)"))
+    out.append(overlay_block(t, ctx))
     if ut is None:
         out.append(block("ERROR lines in leapp-upgrade.log (newest first)", "grep ERROR var/log/leapp/leapp-upgrade.log | tac", missing="var/log/leapp/leapp-upgrade.log"))
         out.append(block("last 40 lines of leapp-upgrade.log", "tail -n 40 var/log/leapp/leapp-upgrade.log", missing="var/log/leapp/leapp-upgrade.log"))
@@ -4239,17 +6775,29 @@ def net_failures(t, ctx):
         sv = _rhsm_conf(rc).get("server", {})
         if sv.get("hostname"):
             rserver = re.sub(r":443$", "", "%s:%s" % (sv["hostname"].lower(), sv.get("port") or "443"))
-    echo = 0                                     # dnf's lines that only repeat a reason given beside them
+    echo, inbound, unknown_peer = 0, 0, 0                    # dnf's lines that only repeat a reason given beside them
+    c620, pcopy = bool(ctx.get("containerized")), 0
     rex = ctx.get("role") != "rhel"              # SSH failures of remote execution have their own block there
-    for rel0, cands in NET_LOGS + ([("", STEPS)] if ctx.get("role") != "rhel" else []):
-        if cands is STEPS:                       # the errors of task steps: a failed sync or Capsule sync says here where it could not connect
-            prow, pk, rel, _ = t.table(STEPS, limit=64 * 1024 * 1024, tail=True, keep=STEP_COLS)
-            if prow is None or pk not in ("csv", "pipe"):
-                continue
-            text = "\n".join((x.get("started_at") or "")[:19] + " " + (x.get("error") or "").replace("\n", " ") for x in prow
-                             if (x.get("state") or "").lower() != "skipped" and x.get("error") not in (None, "", "\\N", "NULL"))
-        else:
-            text, rel = t.read([rel0] if rel0 else cands, tail=True, limit=LOG_READ, largest=cands is not None)
+    rotated = {}                                 # current file -> rotated copies read
+
+    def sources():
+        for rel0, cands in NET_LOGS + ([("", STEPS)] if ctx.get("role") != "rhel" else []):
+            if cands is STEPS:                   # the errors of task steps: a failed sync or Capsule sync says here where it could not connect
+                prow, pk, rel, _ = t.table(STEPS, limit=64 * 1024 * 1024, tail=True, keep=STEP_COLS)
+                if prow is None or pk not in ("csv", "pipe"):
+                    continue
+                yield "\n".join((x.get("started_at") or "")[:19] + " " + (x.get("error") or "").replace("\n", " ") for x in prow
+                                if (x.get("state") or "").lower() != "skipped" and x.get("error") not in (None, "", "\\N", "NULL")), rel
+            elif rel0 in NET_FAMILY:             # dnf and rhsm rotate weekly: a failure from last week is in a copy
+                chunks, _, _ = read_log_family(t, [rel0], ctx, budget=NET_FAMILY_BYTES)
+                for r, tx in chunks:
+                    if r != rel0:
+                        rotated.setdefault(rel0, []).append(r)
+                    yield tx, r
+            else:
+                yield t.read([rel0] if rel0 else cands, tail=True, limit=LOG_READ, largest=cands is not None)
+
+    for text, rel in sources():
         if text is None or rel in read:
             continue
         read.add(rel)
@@ -4262,12 +6810,19 @@ def net_failures(t, ctx):
                 pos = text.find(lit, le if le >= 0 else len(text))
         name = rel.rsplit("/", 1)[-1]
         used, insights = False, "insights-client" in rel
+        peers = RhsmPeers(text) if name.startswith("rhsm.log") else None
         for ls in sorted(starts):
             le = text.find("\n", ls)
             l = text[ls:le if le >= 0 else len(text)]
+            if c620 and le >= 0 and " pulp-" in l[:80] and any(pulp_copy_620(l, n) for n in _next_lines(text, le)):
+                pcopy += 1                               # 6.20: the pulp containers write each logged line twice; the formatted one is counted
+                continue
             if rex and any(x in l for x in _REX_MARKS):
                 continue
             if insights and " DEBUG " in l[:60]:      # insights-client logs the commands it runs, with the texts it greps for
+                continue
+            if _SSHD_IN.search(l[:200]):               # someone connecting to this host's sshd: not a download this host made
+                inbound += 1
                 continue
             how = _net_how(l)
             if how is None:
@@ -4286,13 +6841,20 @@ def net_failures(t, ctx):
                     continue
             dest, told = _net_dest(l), True
             if not dest or (dest.startswith("repo ") and how[0] != "metadata download failed"):
-                near = _near_dest(text, ls, l)
-                if near:
-                    dest, told = near, False
-                elif name.startswith("rhsm.log") and rserver:
-                    dest, told = rserver, False
-                elif not dest:
-                    dest = "(no host on the line)"
+                if peers is not None:
+                    # rhsm.log: the server of this process's latest 'Connection built' line, not today's rhsm.conf
+                    pe_ = peers.peer(ls)
+                    dest, told = (pe_ + ("" if re.search(r":\d+$", pe_) else ":443")) if pe_ else "(server unknown)", False
+                    dest = re.sub(r":443$", "", dest)
+                    if pe_ and peers.proxy_of(ls):          # this connection went through a proxy: it is part of where it went
+                        dest += " via proxy %s" % re.sub(r"//[^/@\s]+@", "//…@", peers.proxy_of(ls))
+                    unknown_peer += pe_ is None
+                else:
+                    near = _near_dest(text, ls, l)
+                    if near:
+                        dest, told = near, False
+                    elif not dest:
+                        dest = "(no host on the line)"
             used = True
             g = groups.setdefault((dest, how[0]), {"n": 0, "first": None, "last": None, "files": set(), "ex": None, "codes": set(), "told": False})
             orig = l
@@ -4323,8 +6885,9 @@ def net_failures(t, ctx):
         for k in [k for k, g in groups.items() if k[1] == "metadata download failed" and dnf_logs(g)]:
             echo += groups.pop(k)["n"]
     title = "download and connection failures, by destination (newest first)"
-    cmd = "grep -hE '%s' %s" % ("|".join(ere_escape(x) for x in NET_LITS),           # every phrase the block looks for
-                                " ".join(sorted(read) or ["var/log/dnf.log", "var/log/rhsm/rhsm.log", "var/log/messages"]))
+    copies = set(r for v in rotated.values() for r in v)
+    cmd = "%s -hE '%s' %s" % ("zgrep" if copies else "grep", "|".join(ere_escape(x) for x in NET_LITS),           # every phrase the block looks for
+                              " ".join(sorted((r + "*") if r in rotated else r for r in read if r not in copies) or ["var/log/dnf.log", "var/log/rhsm/rhsm.log", "var/log/messages"]))
     if not read:
         ctx["net_dests"] = []
         return block(title, cmd, approx=True, missing=[r or c[0] for r, c in NET_LOGS])
@@ -4336,28 +6899,37 @@ def net_failures(t, ctx):
             dest, guessed = "(%s)" % dest, True
         how = kind + ((" (%s)" % ", ".join(sorted(g["codes"]))) if g["codes"] else "")
         items.append((g, dest[:40], how[:38]))
-    lines = last_seen_rows(items)
+    lines = last_seen_rows(items, t)
     ctx["net_dests"] = []
     for (dest, _), g in shown:
         if not dest.startswith(("(", "repo ", "/")) and dest not in ctx["net_dests"]:
             ctx["net_dests"].append(dest)
-    searched = ", ".join(r.rsplit("/", 1)[-1] for r in sorted(read))
+    searched = ", ".join(r.rsplit("/", 1)[-1] + ((" + %s" % plural(len(rotated[r]), "rotated copy", "rotated copies")) if r in rotated else "")
+                         for r in sorted(read) if r not in copies)
     note = "%s in %s · last seen, lines, destination, how, since when · searched: %s" % (plural(sum(g["n"] for g in groups.values()), "line"), plural(len(groups), "group"), searched) if groups else \
            "(none) · searched: %s" % searched
     if len(rows) > NET_ROWS:
         note += " · %d older groups not shown" % (len(rows) - NET_ROWS)
     if echo:
         note += " · %s of dnf's 'Cannot download' that only repeat a reason above are left out" % plural(echo, "line")
+    if inbound:
+        note += " · %s from sshd about incoming SSH connections left out (not downloads)" % plural(inbound, "line")
+    if pcopy:
+        note += " · 6.20: %s left out that are the pulp containers' second, bare copy of a line counted here (a retry Pulp logs is a line too)" % plural(pcopy, "line")
     if guessed:
-        note += " · a destination in ( ) is not on the failing line: it is from the lines next to it or, for rhsm.log, the server in rhsm.conf"
+        note += " · a destination in ( ) is not on the failing line: it is from the lines next to it or, for rhsm.log, the latest 'Connection built: host=' line of the same process"
+    if unknown_peer:
+        note += " · %s of rhsm.log with no such line before it: '(server unknown)'%s" % (plural(unknown_peer, "line"), (" (rhsm.conf now names %s)" % rserver) if rserver else "")
     refs = [{"rel": g["ex"][0], "raw": g["ex"][1], "q": ""} if g["ex"] else None for _, g in shown]
     return block(title, cmd, lines, srcs or sorted(read), approx=True, note=note, empty="(none)", refs=refs)
 
 
 NET_ROWS = 12
+NET_FAMILY = ("var/log/dnf.log", "var/log/dnf.librepo.log", "var/log/rhsm/rhsm.log")
+NET_FAMILY_BYTES = 128 * 1024 * 1024
 
 
-def last_seen_rows(items):
+def last_seen_rows(items, t=None):
     """The rows of a newest-first table of failures, from (group, destination, how). When it was last seen comes first,
     since the rows are in that order; then how many lines, where to, how it failed, since when (for a failure seen at
     more than one time; the column is left out when no row has one) and the logs."""
@@ -4365,10 +6937,12 @@ def last_seen_rows(items):
     rows = []
     for g, dest, how in items:
         last = g["last"].strftime(stamp) if g["last"] else "(no time)"
-        since = ("since " + g["first"].strftime(stamp)) if g["first"] and g["first"].strftime(stamp) != last else ""
-        rows.append((last, fmt_n(g["n"]), dest, how, since, ", ".join(sorted(g["files"]))))
+        # a log read only in part: the first line seen is where the reading began, not when the failure began
+        cut = t is not None and any(v[0] < v[1] and r.rsplit("/", 1)[-1] in g["files"] for r, v in t.read_max.items())
+        since = (("at least since " if cut else "since ") + g["first"].strftime(stamp)) if g["first"] and g["first"].strftime(stamp) != last else ""
+        rows.append((last, ("≥" if cut else "") + fmt_n(g["n"]), dest, how, since, ", ".join(sorted(g["files"]))))
     wide = any(r[4] for r in rows)
-    return [("%-16s  %6s  %-40s %-38s %-22s %s" % r) if wide else ("%-16s  %6s  %-40s %-38s %s" % (r[:4] + r[5:])) for r in rows]
+    return [("%-16s  %6s  %-40s %-38s %-28s %s" % r) if wide else ("%-16s  %6s  %-40s %-38s %s" % (r[:4] + r[5:])) for r in rows]
 
 
 def net_facts(t, ctx):
@@ -4441,6 +7015,15 @@ def net_facts(t, ctx):
                 px.append("%s %s=%s" % (label, m.group(1), re.sub(r"//[^/@\s]+@", "//…@", m.group(2).strip("'\""))))
                 if crel not in srcs:
                     srcs.append(crel)
+    rl, rlrel = t.read(["var/log/rhsm/rhsm.log"], tail=True, limit=LOG_READ)
+    used = {}
+    for m in _RHSM_PROXY.finditer(rl or ""):
+        used[m.group(1)] = used.get(m.group(1), 0) + 1
+    if used:      # what subscription-manager used at the time can differ from the files at collection
+        px.append("rhsm.log: connections through %s (set at the time they were made, not necessarily in the files at collection)" %
+                  ", ".join("%s ×%s" % (re.sub(r"//[^/@\s]+@", "//…@", k), fmt_n(v)) for k, v in sorted(used.items(), key=lambda kv: -kv[1])[:3]))
+        if rlrel not in srcs:
+            srcs.append(rlrel)
     lines.append("%-40s %s" % ("proxy", " · ".join(px) if px else "none set in rhsm.conf, dnf.conf or /etc/environment"))
     names = [ere_escape(d.rsplit(":", 1)[0] if re.search(r":\d+$", d) else d) for d in dests[:NET_ROWS]]
     cmd = "grep -sE '%s' etc/hosts; grep -s nameserver etc/resolv.conf; grep -sE '^ *(proxy|no_proxy|hostname|baseurl)' etc/rhsm/rhsm.conf etc/dnf/dnf.conf" % "|".join(names)
@@ -4451,6 +7034,10 @@ def ere_escape(text):
     """text as a grep -E pattern: only the characters that mean something there get a backslash (re.escape also puts
     one before '-', which grep 3.8 and later warn about)."""
     return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", text)
+
+
+# incoming SSH connections that the client dropped (port scans, load balancers): sshd's lines, not this host's downloads
+_SSHD_IN = re.compile(r"\bsshd(?:-session)?\[\d+\]:|kex_exchange_identification")
 
 
 REX_LITS = ["Net::SSH::", "ssh: connect to host", "Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED", "Permission denied (",
@@ -4481,12 +7068,18 @@ def rex_failures(t, ctx):
         text, rel = t.read([rel0], tail=True, limit=LOG_READ)
         if text is not None:
             texts.append((rel, text))
+    if not texts and ctx.get("containerized"):         # 6.20: the smart proxy logs to the journal
+        jp = j620_read(t, ctx, "proxy")
+        if jp and jp["n"]:
+            texts.append((jp["rel"], jp["text"]))
     prow, pk, srel, _ = t.table(STEPS, limit=64 * 1024 * 1024, tail=True, keep=STEP_COLS)
     if prow is not None and pk in ("csv", "pipe"):
         texts.append((srel, "\n".join((x.get("started_at") or "")[:19] + " " + (x.get("error") or "").replace("\n", " ") for x in prow
                                       if x.get("error") not in (None, "", "\\N", "NULL"))))
+    amount = {}                              # what each source held, for the empty note
     for rel, text in texts:
         read.append(rel)
+        amount[rel] = "%s (%s)" % (rel.rsplit("/", 1)[-1], plural(nlines(text), "step with an error text" if rel == srel else "line", "steps with an error text" if rel == srel else None))
         starts = set()
         for lit in REX_LITS:
             pos = text.find(lit)
@@ -4513,12 +7106,12 @@ def rex_failures(t, ctx):
         return block(title, cmd, approx=True, missing=REX_LOGS[0])
     rows = sorted(groups.items(), key=lambda kv: (kv[1]["last"] is None, -(kv[1]["last"] - datetime.datetime(1970, 1, 1)).total_seconds() if kv[1]["last"] else -kv[1]["n"], kv[0]))
     shown = rows[:NET_ROWS]
-    lines = last_seen_rows([(g, host[:40], how) for (host, how), g in shown])
+    lines = last_seen_rows([(g, host[:40], how) for (host, how), g in shown], t)
     searched = ", ".join(r.rsplit("/", 1)[-1] for r in read)
     note = ("%s on %s · searched: %s" % (plural(sum(g["n"] for g in groups.values()), "line"), plural(len(set(h for h, _ in groups)), "host"), searched)) if groups else ""
     if len(rows) > NET_ROWS:
         note += " · %d older groups not shown" % (len(rows) - NET_ROWS)
-    return block(title, cmd, lines, read, approx=True, note=note, empty="(none in %s)" % searched,
+    return block(title, cmd, lines, read, approx=True, note=note, empty="(none in %s)" % ", ".join(amount.get(r, r.rsplit("/", 1)[-1]) for r in read),
                  refs=[{"rel": g["ex"][0], "raw": g["ex"][1], "q": ""} for _, g in shown])
 
 
@@ -4526,11 +7119,666 @@ HISTORY = ["sos_commands/dnf/dnf_history", "sos_commands/dnf/dnf_history_list", 
            "sos_commands/dnf/dnf_-C_history", "sos_commands/dnf/dnf*history*"]
 BOOTS = ["sos_commands/systemd/journalctl_--list-boots", "sos_commands/logs/journalctl_--list-boots",
          "sos_commands/logs/journalctl_--no-pager_--list-boots"]
+BOOT_NEAR = 120          # seconds: a journal boot row this close to the kernel's boot time is that boot
+
+
+def boot_time(t, ctx):
+    """When the running system booted, host local time: proc/stat btime (UTC seconds, shifted by the host's offset), else
+    the collection time minus the uptime. (datetime, how) or (None, '')."""
+    tx, _ = t.read(["proc/stat"])
+    m = re.search(r"^btime\s+(\d+)", tx or "", re.M)
+    if m:
+        w = _EPOCH + datetime.timedelta(seconds=int(m.group(1)), minutes=ctx.get("utc_offset") or 0)
+        return w, "proc/stat btime" + ("" if ctx.get("utc_offset") is not None else " (UTC: the host's offset is not known)")
+    up = re.search(r"\bup\s+(?:(\d+)\s+days?,?\s*)?(?:(\d+):(\d\d)|(\d+)\s+min)?", ctx.get("uptime") or "")
+    col = parse_when(ctx.get("collected") or "")
+    if up and any(up.groups()) and col:
+        d, hh, mm, mins = up.groups()
+        secs = int(d or 0) * 86400 + int(hh or 0) * 3600 + int(mm or 0) * 60 + int(mins or 0) * 60
+        return col - datetime.timedelta(seconds=secs), "collection time minus uptime (to the minute)"
+    return None, ""
+
+
+def journald_store(t):
+    """How journald keeps the journal, from the report: ({setting: (value, file)} for Storage, SystemMaxUse, MaxRetentionSec
+    (the last file that sets one wins, as journald reads them), on_disk: True / False / None (var/log/journal in sos's
+    listing of var/log; None when the listing is not in the report))."""
+    sets = {}
+    for rel in ["etc/systemd/journald.conf"] + sorted(t.glob("etc/systemd/journald.conf.d/*.conf")) + sorted(t.glob("usr/lib/systemd/journald.conf.d/*.conf")):
+        tx, _ = t.read([rel])
+        for l in (tx or "").splitlines():
+            m = re.match(r"^\s*(Storage|SystemMaxUse|MaxRetentionSec)\s*=\s*(\S*)", l)
+            if m:
+                sets[m.group(1)] = (m.group(2), rel)
+    lsv, _ = t.read(["sos_commands/logs/ls_-alZRs_.var.log", "sos_commands/logs/ls_-alRh_.var.log", "sos_commands/logs/ls_-alZR_.var.log"], limit=8 * 1024 * 1024)
+    on_disk = None if lsv is None else bool(re.search(r"^/?var/log/journal:|\sjournal$", lsv, re.M))
+    if on_disk is None and t.glob("var/log/journal/*"):
+        on_disk = True
+    return sets, on_disk
+
+
+def journal_start_note(t, ago):
+    """Why the journal starts `ago` after the kernel booted, as far as the report says: kept in memory only (then it is
+    not persistent), or on disk with its older entries removed."""
+    sets, on_disk = journald_store(t)
+    st, strel = sets.get("Storage", ("", None))
+    lim = ", ".join("%s=%s" % (k, sets[k][0]) for k in ("SystemMaxUse", "MaxRetentionSec") if k in sets and sets[k][0])
+    how = "journald's size or age limit%s" % ((": " + lim) if lim else "")
+    if st.lower() in ("volatile", "none"):
+        return "journal not persistent (Storage=%s in %s): --list-boots has one boot, starting %s after the kernel booted" % (st, strel, ago)
+    if st.lower() == "persistent" or on_disk:
+        return "the journal starts %s after the kernel booted: it is kept on disk (%s), and its older entries were removed (%s)" % (
+            ago, ("Storage=persistent in %s" % strel) if st.lower() == "persistent" else "var/log/journal exists", how)
+    if on_disk is False:
+        return "journal not persistent (Storage=%s and no var/log/journal: kept in memory only): --list-boots has one boot, starting %s after the kernel booted" % (st or "auto", ago)
+    return "the journal starts %s after the kernel booted (--list-boots has one boot; whether journald keeps it on disk is not in this report)" % ago
+
+
+def boot_rows(t, ctx):
+    """The boots a report shows: [(time, label, rel, raw)] oldest first, and a note. journalctl --list-boots gives the
+    first entry the journal kept of each boot; its oldest row is where the journal starts, which is the boot only when
+    it is that close to a known boot. The running boot is taken from the kernel (boot_time) when the list misses it."""
+    bt, how = ctx.get("boot_time"), ctx.get("boot_how", "")
+    text, rel = t.read(BOOTS)
+    rows, notes = [], []
+    if text is not None:
+        got = []
+        for l in text.splitlines():
+            m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", l)
+            w = parse_when(m.group(1)) if m else None
+            if w:
+                got.append((w, l))
+        got.sort(key=lambda x: x[0])
+        near = lambda w: bt is not None and abs((w - bt).total_seconds()) <= BOOT_NEAR
+        for i, (w, l) in enumerate(got):
+            label = "boot"
+            if bt is not None and w > bt + datetime.timedelta(seconds=BOOT_NEAR):
+                # the kernel has been up since bt, so no boot happened here: the journal of the running boot starts later
+                label = "journal of the running boot starts (not a boot; the kernel booted %s earlier)" % _ago_text(w - bt)
+            elif i == 0 and not near(w):
+                label = "journal starts (boot may be earlier)"
+            rows.append((w, label, rel, l))
+        if bt is not None and got and not any(near(w) for w, _ in got):
+            if len(got) == 1 and got[0][0] > bt + datetime.timedelta(seconds=BOOT_NEAR):
+                notes.append(journal_start_note(t, _ago_text(got[0][0] - bt)))
+            elif got[-1][0] > bt:
+                notes.append("the journal's newest boot row starts %s after the kernel booted" % _ago_text(got[-1][0] - bt))
+    if bt is not None and not any(abs((w - bt).total_seconds()) <= BOOT_NEAR and lab == "boot" for w, lab, _, _ in rows):
+        rows.append((bt, "boot (running system, from %s)" % how.split(" (")[0], "proc/stat" if how.startswith("proc") else "uptime", "btime" if how.startswith("proc") else ctx.get("uptime", "")))
+    rows.sort(key=lambda x: x[0])
+    return rows, rel, "; ".join(notes)
+
+
 _HIST_ROW = re.compile(r"^\s*(\d+)\s*\|?\s*(.*?)\s*\|?\s*(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?)\s*\|?\s*(.*?)\s*$")
+
+
+# ---- package transactions you can open: what ran, the result and the packages of each row of dnf_history ----
+# Read from sos_commands/dnf/dnf_history (the rows), var/log/dnf.rpm.log (one line per package, with a time), var/log/dnf.log
+# (the run's Command: line, its errors and warnings) and the logs of what ran at that time. `dnf history info` is used when
+# sos collected it. yum on RHEL 7 goes through the same code (yum_history lists the login user, yum.log the packages).
+DNF_TX_MAX = 400             # transactions that get a detail, the newest
+DNF_PKG_SHOW = 60            # package names listed per group
+DNF_LINES_SHOW = 8           # error, warning and output lines listed
+DNF_FLAGS = (("*", "the transaction was aborted before it completed"),
+             ("#", "the transaction completed, but with a non-zero exit status"),
+             ("E", "the transaction completed, but printed warnings or errors while it ran"),
+             ("<", "the rpm database was changed outside dnf before this transaction"),
+             (">", "the rpm database was changed outside dnf after this transaction"),
+             ("P", "the transaction completed, but problems already existed in the rpm database"),
+             ("s", "the transaction completed, but --skip-broken was on and some packages were skipped"))
+DNF_ACTIONS = {"I": "Install", "U": "Upgrade", "E": "Removed", "D": "Downgrade", "O": "Obsoleted", "R": "Reinstall", "C": "Reason Change"}
+DNF_ACTION_WORDS = (("install", "packages were installed"), ("upgrade", "packages were upgraded"), ("update", "packages were upgraded"),
+                    ("removed", "packages were removed"), ("erase", "packages were removed"), ("downgrade", "packages were downgraded"),
+                    ("reinstall", "packages were installed again in the same version"), ("obsolet", "packages were replaced by packages that obsolete them"),
+                    ("reason", "why a package is installed (asked for, or as a dependency) was changed"))
+_DNF_COUNTED = {"Installed": "installed", "Install": "installed", "Dep-Install": "installed", "Upgrade": "upgraded", "Updated": "upgraded", "Erase": "removed", "Erased": "removed",
+                "Removed": "removed", "Obsoleted": "obsoleted", "Reinstall": "reinstalled", "Downgrade": "downgraded"}
+_DNF_RPM = re.compile(r"^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)\S* +(\w+) +(.*)$")
+_DNF_PKG = re.compile(r"^(Installed|Install|Dep-Install|Upgrade|Upgraded|Updated|Erase|Erased|Removed|Obsoleted|Obsolete|Obsoleting|Reinstall|Reinstalled|Downgrade|Downgraded|Cleanup|Verified): (\S+)\s*$")
+_YUM_RPM = re.compile(r"^([A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d) (.*)$")
+_DNF_CALLER = re.compile(r"\b(?:dnf|yum|microdnf|rpm|leapp|satellite-maintain|foreman-maintain|satellite-installer|foreman-installer|foremanctl)\b")
+_DNF_ANSIBLE = re.compile(r"ansible-(?:ansible\.(?:legacy|builtin)\.)?(?:dnf|yum|package|dnf5)\b.*Invoked with")
+
+
+def _rotated(t, base):
+    """A log and its rotated copies, oldest first: base.3, base.2, base.1, base (dated copies by their name)."""
+    def key(r):
+        tail = r[len(base):]
+        m = re.match(r"^[.-](\d{1,3})(?:\.\w+)?$", tail)
+        return (0, -int(m.group(1)), "") if m else (1, 0, "") if not tail else (0, -1000, tail)
+    return sorted((r for r in set(t.glob(base + "*")) | (set([base]) if t.exists(base) else set()) if not ARCHIVE.search(r)), key=key)
+
+
+def _dnf_read(t, rel, limit=64 * 1024 * 1024):
+    try:
+        with open_log(os.path.join(t.root, rel)) as fh:
+            return fh.read(limit).decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def _pkg_name(nevra):
+    """('name', 'version-release', 'arch') of name-[epoch:]version-release.arch."""
+    arch = ""
+    m = re.match(r"^(.*)\.([A-Za-z0-9_]+)$", nevra)
+    if m and re.match(r"^(noarch|x86_64|i[3-6]86|aarch64|ppc64le|ppc64|s390x|src)$", m.group(2)):
+        nevra, arch = m.group(1), m.group(2)
+    p = nevra.rsplit("-", 2)
+    return (p[0], "%s-%s" % (p[1], p[2]), arch) if len(p) == 3 else (nevra, "", arch)
+
+
+def dnf_history_rows(t):
+    """The rows of dnf_history (or yum_history): (rows, rel, second column). A row: id, ln (its line in the file), cmd (the
+    second column as printed: the command line, cut by dnf at 24 characters, or yum's login user), when ('YYYY-MM-DD HH:MM',
+    the host's local time), actions, altered (int or None), flags."""
+    text, rel = t.read(HISTORY)
+    if text is None:
+        return [], None, ""
+    col, rows = "Command line", []
+    for n, l in enumerate(text.splitlines(), 1):
+        if re.match(r"^\s*ID\s*\|", l):
+            col = (l.split("|") + ["", ""])[1].strip() or col
+            continue
+        m = _HIST_ROW.match(l)
+        if not m:
+            continue
+        tid, cmdl, when, rest = m.groups()
+        parts = [x.strip() for x in rest.split("|")] if "|" in rest else [rest.strip()]
+        am = re.match(r"^(\d+)\s*(.*)$", parts[-1]) if parts and parts[-1] else None
+        if am is None and len(parts) == 1:              # no bars: 'Install 3 EE'
+            am = re.search(r"(\d+)\s*(\S*)\s*$", parts[0])
+            acts = parts[0][:am.start()].strip() if am else parts[0]
+        else:
+            acts = ", ".join(x for x in parts[:-1] if x) if am else ", ".join(x for x in parts if x)
+        rows.append({"id": int(tid), "ln": n, "cmd": cmdl.strip(" |"), "when": when[:16], "actions": acts,
+                     "altered": int(am.group(1)) if am else None, "flags": re.sub(r"\s+", "", am.group(2)) if am else "", "raw": l})
+    return rows, rel, col
+
+
+def dnf_rpm_events(t, ref=None):
+    """The package log, oldest line first: {ev: [(wall time 'YYYY-MM-DD HH:MM:SS', action, package, file, line)], out: the
+    other lines with a time (what package scripts printed), files, first (the first time in the log), yum}. dnf.rpm.log
+    with its rotated copies; var/log/yum.log when there is no dnf.rpm.log."""
+    files = _rotated(t, "var/log/dnf.rpm.log")
+    yum = False
+    if not files:
+        files, yum = _rotated(t, "var/log/yum.log"), True
+    ev, out, first = [], [], ""
+    for rel in files:
+        text = _dnf_read(t, rel)
+        if text is None:
+            continue
+        years = {}
+        for n, l in enumerate(text.splitlines(), 1):
+            if yum:
+                m = _YUM_RPM.match(l)
+                if not m:
+                    continue
+                st = m.group(1)
+                if st not in years:
+                    w = parse_when(st, ref)
+                    years[st] = w.strftime("%Y-%m-%d %H:%M:%S") if w else ""
+                wall, msg = years[st], m.group(2)
+                if not wall:
+                    continue
+            else:
+                m = _DNF_RPM.match(l)
+                if not m:
+                    if out and out[-1][3] == rel and out[-1][4] == n - 1 - out[-1][5] and l.strip():      # a script's output goes on over several lines
+                        out[-1][5] += 1
+                    continue
+                wall, msg = m.group(1) + " " + m.group(2), m.group(4)
+            first = first or wall
+            p = _DNF_PKG.match(msg)
+            if p:
+                ev.append((wall, p.group(1), p.group(2), rel, n))
+            elif "logging initialized" not in msg and msg.strip():
+                out.append([wall, clean(mask_secrets(msg), 200), "", rel, n, 0])
+    return {"ev": ev, "out": out, "files": files, "first": first, "yum": yum}
+
+
+def dnf_log_marks(t):
+    """From dnf.log and its rotated copies, oldest first: the lines that say what ran and what went wrong.
+    [(wall time, kind, text, file, line)], kind 'cmd' (Command: …), 'run' (Running transaction) or 'bad' (a WARNING, ERROR
+    or CRITICAL line)."""
+    marks, files, first = [], _rotated(t, "var/log/dnf.log"), ""
+    for rel in files:
+        text = _dnf_read(t, rel)
+        if text is None:
+            continue
+        if not first:
+            m = _DNF_RPM.match(text[:200].split("\n", 1)[0])
+            first = (m.group(1) + " " + m.group(2)) if m else ""
+        for n, l in enumerate(text.splitlines(), 1):
+            if "Command: " not in l and "Running transaction" not in l and " WARNING " not in l and " ERROR " not in l and " CRITICAL " not in l:
+                continue
+            m = _DNF_RPM.match(l)
+            if not m:
+                continue
+            wall, lvl, msg = m.group(1) + " " + m.group(2), m.group(3), m.group(4)
+            if msg.startswith("Command: "):
+                marks.append((wall, "cmd", msg[9:].strip(), rel, n))
+            elif msg.strip() == "Running transaction":
+                marks.append((wall, "run", "", rel, n))
+            elif lvl in ("WARNING", "ERROR", "CRITICAL"):
+                marks.append((wall, "bad", "%s %s" % (lvl, clean(mask_secrets(msg), 240)), rel, n))
+    return marks, files, first
+
+
+def _grep_lines(t, rel, needle, limit=96 * 1024 * 1024):
+    """(line number, line) of the lines of a log that hold a text, without decoding the rest: the file's first `limit` bytes."""
+    try:
+        with open_log(os.path.join(t.root, rel)) as fh:
+            buf = fh.read(limit)
+    except Exception:
+        return
+    nd, pos, line, at = needle.encode(), 0, 1, 0
+    while True:
+        i = buf.find(nd, pos)
+        if i < 0:
+            return
+        line += buf.count(b"\n", at, i)
+        at = i
+        ls = buf.rfind(b"\n", 0, i) + 1
+        le = buf.find(b"\n", i)
+        le = len(buf) if le < 0 else le
+        yield line, buf[ls:le].decode("utf-8", "replace")
+        pos = le
+
+
+def _log_span(t, rel, ref):
+    """(first, last) time of a log as 'YYYY-MM-DD HH:MM:SS', from its first and last lines that carry one."""
+    full = os.path.join(t.root, rel)
+    try:
+        if COMPRESSED.search(rel):
+            text = _dnf_read(t, rel, 32 * 1024 * 1024) or ""
+            head, tail = text[:16384], text[-16384:]
+        else:
+            with open(full, "rb") as fh:
+                head = fh.read(16384).decode("utf-8", "replace")
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - 16384))
+                tail = fh.read().decode("utf-8", "replace")
+    except (OSError, IOError):
+        return "", ""
+
+    def stamp(lines):
+        for l in lines:
+            w = parse_when(l[:40], ref)
+            if w:
+                return w.strftime("%Y-%m-%d %H:%M:%S")
+        return ""
+    return stamp(head.splitlines()[:60]), stamp(reversed(tail.splitlines()[-200:]))
+
+
+def dnf_context(t, ctx):
+    """What else the report shows running, to say what called dnf: spans (a log that covers a stretch of time: a foremanctl
+    run, an installer run, Leapp, the installation of the system), starts (satellite-maintain runs: their start only) and
+    lines (sudo commands, Ansible package tasks). Times are the host's, as each log writes them."""
+    ref = ref_time(ctx)
+    spans, starts, lines = [], [], []
+    if ctx.get("containerized"):
+        for r in foremanctl_runs(t):
+            a, b = str(r["start"])[:19].replace("T", " "), str(r["end"])[:19].replace("T", " ")
+            if len(a) == 19 and len(b) == 19:
+                spans.append({"a": a, "b": b, "what": "the foremanctl run", "rel": r["rel"], "ln": r.get("ln") or 1,
+                              "more": clean(r["plays"][0], 60) if r.get("plays") else clean(r.get("first") or "", 60)})
+    try:
+        inst = installer_files(t, ctx)
+    except Exception:
+        inst = []
+    for rel in inst[:40]:
+        a, b = _log_span(t, rel, ref)
+        if a and b:
+            spans.append({"a": a, "b": b, "what": "the installer run", "rel": rel, "ln": 1, "more": ""})
+    for rel in ("var/log/leapp/leapp-upgrade.log", "var/log/leapp/leapp-preupgrade.log"):
+        if t.exists(rel):
+            a, b = _log_span(t, rel, ref)
+            if a and b:
+                spans.append({"a": a, "b": b, "what": "the Leapp run", "rel": rel, "ln": 1, "more": ""})
+    for rel in ("var/log/anaconda/journal.log", "var/log/anaconda/syslog"):
+        if t.exists(rel):
+            a, b = _log_span(t, rel, ref)
+            if a and b:              # the installer's own log is often written in UTC, before the host has its time zone: said when that is what fits
+                spans.append({"a": a, "b": b, "what": "the installation of the system", "rel": rel, "ln": 1, "more": "", "utc": ctx.get("utc_offset") or 0})
+                break
+    try:
+        runs = list(maint_runs(t, ctx)[0])
+    except Exception:
+        runs = []
+    for r in runs:
+        if r.get("start"):
+            starts.append({"a": r["start"].strftime("%Y-%m-%d %H:%M:%S"), "until": r["until"].strftime("%Y-%m-%d %H:%M:%S") if r.get("until") else "",
+                           "what": "satellite-maintain %s" % clean(r["args"], 80), "rel": r["rel"]})
+    for base, want in (("var/log/secure", "COMMAND="), ("var/log/messages", "Invoked with")):
+        for rel in _rotated(t, base)[-4:]:
+            for n, l in _grep_lines(t, rel, want):
+                if len(lines) > 20000:
+                    break
+                if want == "COMMAND=":
+                    if not _DNF_CALLER.search(l.split("COMMAND=", 1)[1]):
+                        continue
+                    who = re.search(r"sudo(?:\[\d+\])?:\s+(\S+) :", l)
+                    what = "sudo by %s: %s" % (who.group(1), clean(mask_secrets(l.split("COMMAND=", 1)[1]), 160)) if who else clean(mask_secrets(l.split("COMMAND=", 1)[1]), 160)
+                elif _DNF_ANSIBLE.search(l):
+                    what = "an Ansible package task: %s" % clean(mask_secrets(re.sub(r"^.*?(ansible-\S+?)(?:\[\d+\])?: ", r"\1: ", l)), 170)
+                else:
+                    continue
+                w = parse_when(l[:32], ref)
+                if w:
+                    lines.append({"a": w.strftime("%Y-%m-%d %H:%M:%S"), "what": what, "rel": rel, "ln": n})
+    return {"spans": spans, "starts": starts, "lines": sorted(lines, key=lambda x: x["a"])}
+
+
+def _hm(a, day=""):
+    """'HH:MM' of a wall time, with its date when that is another day."""
+    return a[11:16] if a[:10] == day or not day else a[:16]
+
+
+def dnf_history_info(t):
+    """{transaction id: (file, the text of its 'dnf history info')} when sos collected it (an sos option; normally not)."""
+    got = {}
+    for rel in sorted(set(t.glob("sos_commands/dnf/dnf*history_info*")) | set(t.glob("sos_commands/yum/yum*history_info*"))):
+        text = _dnf_read(t, rel, 8 * 1024 * 1024)
+        if not text:
+            continue
+        cur = None
+        for l in text.splitlines():
+            m = re.match(r"^Transaction ID\s*:\s*(\d+)", l)
+            if m:
+                cur = int(m.group(1))
+                got[cur] = (rel, [])
+            if cur is not None and len(got[cur][1]) < 400:
+                got[cur][1].append(l)
+    return got
+
+
+def dnf_transactions(t, ctx):
+    """Every row of dnf_history with what the report shows about it: {rel, col, rows, log, note}. Each row gains: pk (its
+    package lines of dnf.rpm.log, matched by time: the lines from its start to the start of the next transaction; lines
+    in the minute the next one started, and the lines of transactions that share a minute, go by order and by the Altered
+    count), groups, count, span, state ('ok', 'older', 'none'), how (what the matching did, in words), full (the whole
+    command line from dnf.log), bad (dnf.log's warnings and errors in its time), out (other output in dnf.rpm.log),
+    cause (what ran then). Kept on the Tree."""
+    got = getattr(t, "_dnf_tx", None)
+    if got is not None:
+        return got
+    rows, rel, col = dnf_history_rows(t)
+    res = {"rel": rel, "col": col, "rows": rows, "log": None, "files": [], "info": {}}
+    t._dnf_tx = res
+    if not rows:
+        return res
+    ref = ref_time(ctx)
+    log = dnf_rpm_events(t, ref)
+    marks, dfiles, dfirst = dnf_log_marks(t)
+    res["log"], res["dfiles"], res["dfirst"] = log, dfiles, dfirst
+    try:
+        res["info"] = dnf_history_info(t)
+    except Exception:
+        res["info"] = {}
+    try:
+        cx = dnf_context(t, ctx)
+    except Exception:
+        cx = {"spans": [], "starts": [], "lines": []}
+    ev, first = log["ev"], log["first"]
+    order = sorted(rows, key=lambda r: (r["when"], r["id"]))
+    i, n = 0, len(ev)
+    for k, r in enumerate(order):
+        B = r["when"]
+        nb = order[k + 1]["when"] if k + 1 < len(order) else None           # where the next transaction starts (the same minute, when they share one)
+        nd = next((x["when"] for x in order[k + 1:] if x["when"] > B), None)      # the next later minute
+        lim = (nb if nb and nb > B else nd)                                 # the last minute whose lines may still be this transaction's
+        while i < n and ev[i][0][:16] < B:                                  # lines before it that no transaction took
+            i += 1
+        need = r["altered"]
+        pk, cnt, amb = [], 0, 0
+        while i < n:
+            e = ev[i]
+            m = e[0][:16]
+            if nb is not None and m >= nb:                                   # the minute the next one started in (or shared): by order and count
+                if lim is not None and m > lim:
+                    break
+                if e[1] in _DNF_COUNTED and (need is None or cnt >= need):
+                    break
+                if not pk and nb > B and first[:16] > B:                     # it began before the log does: the lines of the next one's minute are not its own
+                    break
+                amb += 1
+            if e[1] in _DNF_COUNTED:
+                cnt += 1
+            pk.append(e)
+            i += 1
+        r["pk"], r["count"], r["amb"] = pk, cnt, amb
+        r["shared"] = sum(1 for x in order if x["when"] == B)
+        r["span"] = (pk[0][0], pk[-1][0]) if pk else ("", "")
+        r["state"] = "ok" if pk else ("nolog" if not log["files"] else "older" if (not first or first[:16] > B) else "none")
+        groups = {}
+        olds = {}
+        for e in pk:
+            if e[1] in ("Upgraded", "Downgraded"):
+                olds.setdefault(_pkg_name(e[2])[0], []).append(e[2])
+        for e in pk:
+            g = _DNF_COUNTED.get(e[1])
+            if not g:
+                continue
+            nm, ver, arch = _pkg_name(e[2])
+            old = olds.get(nm) if g in ("upgraded", "downgraded") else None
+            if old:
+                ov = _pkg_name(old.pop(0))[1]
+                groups.setdefault(g, []).append("%s %s → %s%s" % (nm, ov, ver, (" (%s)" % arch) if arch else ""))
+            else:
+                groups.setdefault(g, []).append(e[2])
+        r["groups"] = groups
+        # the time it covers: from the start of its minute to its last package line (a minute, when it has none)
+        a, b = B + ":00", (pk[-1][0] if pk else B + ":59")
+        r["out"] = [x for x in log["out"] if (pk[0][0] if pk else a) <= x[0] <= b]
+        bdt = parse_when(B) or ref
+        before = lambda **kw: (bdt - datetime.timedelta(**kw)).strftime("%Y-%m-%d %H:%M:%S")
+        r["run"] = next((x for x in reversed(marks) if x[1] == "run" and before(minutes=1)[:16] <= x[0][:16] <= B), None)
+        r["full"] = None
+        if col.lower().startswith("command") and r["cmd"]:
+            lo = order[k - 1]["when"] if k else ""
+            for x in reversed(marks):
+                if x[1] != "cmd" or x[0][:16] > B:
+                    continue
+                if x[0][:16] < lo or x[0] < before(hours=6):
+                    break
+                words = x[2].split(None, 1)
+                if len(words) > 1 and words[1].startswith(r["cmd"]) or x[2].startswith(r["cmd"]):
+                    r["full"] = x
+                    break
+        # dnf.log's warnings and errors: from the run's own Command: line when that is known, else from the start of its minute
+        r["from"] = r["full"][0] if r["full"] else a
+        r["bad"] = [x for x in marks if x[1] == "bad" and r["from"] <= x[0] <= b]
+        cause = []
+        for s in cx["spans"]:                                               # a log that covers the minute the transaction started in
+            if s["a"] <= B + ":59" and s["b"] >= a:
+                cause.append(("during %s %s–%s (%s)" % (s["what"], _hm(s["a"], B[:10]), _hm(s["b"], s["a"][:10]), s["rel"].rsplit("/", 1)[-1]), s["rel"], s["ln"]))
+            elif s.get("utc"):
+                sh = lambda x: (parse_when(x) + datetime.timedelta(minutes=s["utc"])).strftime("%Y-%m-%d %H:%M:%S")
+                if sh(s["a"]) <= B + ":59" and sh(s["b"]) >= a:
+                    cause.append(("during %s, if its log is written in UTC: %s covers %s–%s, which is then %s–%s host time"
+                                  % (s["what"], s["rel"].rsplit("/", 1)[-1], _hm(s["a"]), _hm(s["b"]), _hm(sh(s["a"]), B[:10]), _hm(sh(s["b"]), sh(s["a"])[:10])), s["rel"], s["ln"]))
+        st = [s for s in cx["starts"] if s["a"] <= b and (not s["until"] or s["until"] > a) and s["a"] >= before(hours=2)]
+        if st:
+            s = st[-1]
+            cause.append(("after '%s' started at %s (%s)" % (s["what"], _hm(s["a"], B[:10]), s["rel"].rsplit("/", 1)[-1]), s["rel"], 0))
+        for s in [x for x in cx["lines"] if before(minutes=2) <= x["a"] <= b][:3]:
+            cause.append(("%s %s: %s" % (_hm(s["a"], B[:10]) + s["a"][16:], s["rel"], s["what"]), s["rel"], s["ln"]))
+        r["cause"] = cause
+    return res
+
+
+def _dnf_words(actions):
+    """The Action(s) column in words: 'I, O, U' -> ['packages were installed', …]."""
+    out = []
+    for a in [x.strip() for x in re.split(r"[,/]", actions) if x.strip()]:
+        name = DNF_ACTIONS.get(a, a)
+        w = next((txt for key, txt in DNF_ACTION_WORDS if key in name.lower()), "'%s' (not one of dnf's action names)" % name)
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def dnf_detail(r, res):
+    """What the report shows about one transaction, as text: {id, head, secs: [(title, [(text, file, line)])], links:
+    [(label, file, line)]}. Nothing here is guessed: what was matched by time says so, and what did not match is said."""
+    rel, log, yum = res["rel"], res.get("log") or {}, bool((res.get("log") or {}).get("yum"))
+    tool = "yum" if yum or "yum" in (rel or "") else "dnf"
+    pkf = (log.get("files") or [""])[-1].rsplit("/", 1)[-1] or ("yum.log" if tool == "yum" else "dnf.rpm.log")
+    B, pk = r["when"], r.get("pk") or []
+    info = (res.get("info") or {}).get(r["id"])
+    links = [("%s line %d" % (rel.rsplit("/", 1)[-1], r["ln"]), rel, r["ln"])]
+    # 1. command or cause
+    c1 = []
+    iscmd = res.get("col", "").lower().startswith("command")
+    icmd = next((l.split(":", 1)[1].strip() for l in (info[1] if info else []) if re.match(r"^Command Line\s*:", l)), "")
+    if not iscmd:
+        c1.append(("run by %s (%s history lists the login user, not the command line)" % (r["cmd"] or "an unnamed user", tool), None, 0))
+    elif icmd:
+        c1.append(("%s %s" % (tool, icmd), info[0], 0))
+        c1.append(("the whole command line, from %s history info, which sos collected here" % tool, None, 0))
+    elif r["cmd"] and r.get("full"):
+        f = r["full"]
+        c1.append((f[2], f[3], f[4]))
+        c1.append(("the whole command line, from the run's Command: line in %s (%s prints the first 24 characters: '%s')" % (f[3].rsplit("/", 1)[-1], rel.rsplit("/", 1)[-1], r["cmd"]), None, 0))
+        links.append(("%s line %d (Command:)" % (f[3].rsplit("/", 1)[-1], f[4]), f[3], f[4]))
+    elif r["cmd"]:
+        c1.append(("%s %s%s" % (tool, r["cmd"], "…" if len(r["cmd"]) >= 24 else ""), None, 0))
+        c1.append(("as %s prints it%s; the run's Command: line is not in the dnf.log of this report" % (rel.rsplit("/", 1)[-1], " (cut at 24 characters)" if len(r["cmd"]) >= 24 else ""), None, 0))
+    else:
+        c1.append(("no command line: %s was called by a program, not typed" % tool, None, 0))
+    cause = r.get("cause") or []
+    for text, crel, cln in cause:
+        c1.append((text, crel, cln))
+    if not cause and not (iscmd and (r["cmd"] or icmd)):
+        c1.append(("nothing in this report shows what called it" if iscmd else "nothing else in this report shows what ran at that time", None, 0))
+    for _, crel, cln in cause[:2]:
+        if crel and cln:
+            links.append(("%s line %d (what ran)" % (crel.rsplit("/", 1)[-1], cln), crel, cln))
+    # 2. result
+    c2 = []
+    if r["actions"]:
+        c2.append(("Action(s) '%s': %s" % (r["actions"], " · ".join(_dnf_words(r["actions"]))), None, 0))
+    if r["altered"] is not None:
+        c2.append(("Altered %s: the packages %s counts as changed (the version an upgrade replaced is not counted again)" % (fmt_n(r["altered"]), tool), None, 0))
+    legend = dict(DNF_FLAGS)
+    seen = []
+    for ch in r["flags"]:
+        if ch in seen:
+            continue
+        seen.append(ch)
+        c2.append(("flag '%s' after Altered: %s" % (ch, legend.get(ch, "not in %s's legend" % tool)), None, 0))
+    if not seen:
+        c2.append(("no flag after Altered: %s recorded nothing unusual" % tool, None, 0))
+    for l in (info[1] if info else []):
+        if re.match(r"^(Return-Code|End time|User|Releasever|Comment)\s*:", l):
+            c2.append(("%s history info: %s" % (tool, " ".join(l.split())), info[0], 0))
+    a, b = r.get("from") or B + ":00", (pk[-1][0] if pk else B + ":59")
+    span = "%s to %s" % (a[11:] if a[:10] == B[:10] else a, b[11:] if b[:10] == a[:10] else b)
+    bad = r.get("bad") or []
+    if not res.get("dfiles"):
+        if tool == "dnf":
+            c2.append(("dnf.log is not in this report: its warnings and errors cannot be shown", None, 0))
+    elif res.get("dfirst") and res["dfirst"][:16] > B:
+        c2.append(("dnf.log starts %s, after this transaction: its warnings and errors of that time are not in this report" % res["dfirst"][:16], None, 0))
+    elif bad:
+        c2.append(("%s in dnf.log from %s:" % (plural(len(bad), "WARNING, ERROR or CRITICAL line"), span), None, 0))
+        for x in bad[:DNF_LINES_SHOW]:
+            c2.append(("  %s %s" % (x[0][11:], x[2]), x[3], x[4]))
+        if len(bad) > DNF_LINES_SHOW:
+            c2.append(("  … and %s more" % fmt_n(len(bad) - DNF_LINES_SHOW), None, 0))
+    else:
+        c2.append(("no WARNING, ERROR or CRITICAL line in dnf.log from %s" % span, None, 0))
+    out = r.get("out") or []
+    if out:
+        c2.append(("%s of other output in %s in that time (what the packages' scripts printed):" % (plural(len(out), "line"), pkf), None, 0))
+        for x in out[:DNF_LINES_SHOW]:
+            c2.append(("  %s %s" % (x[0][11:], x[1]), x[3], x[4]))
+        if len(out) > DNF_LINES_SHOW:
+            c2.append(("  … and %s more" % fmt_n(len(out) - DNF_LINES_SHOW), None, 0))
+    if r.get("run"):
+        links.append(("%s line %d (Running transaction)" % (r["run"][3].rsplit("/", 1)[-1], r["run"][4]), r["run"][3], r["run"][4]))
+    # 3. packages
+    c3 = []
+    first = log.get("first") or ""
+    if r["state"] == "nolog":
+        c3.append(("neither dnf.rpm.log nor yum.log is in this report: the packages of a transaction cannot be listed", None, 0))
+    elif r["state"] == "older":
+        c3.append(("%s starts %s, after this transaction: its packages are not in this report" % (pkf, first[:16] or "later"), None, 0))
+    elif r["state"] == "none":
+        c3.append(("no package line in %s between %s and the next transaction; the log covers that time (it starts %s)" % (pkf, B, first[:16]), None, 0))
+    else:
+        same = pk[0][3] == pk[-1][3]
+        how = "matched by time: the package lines of %s from %s to %s (%s)" % (
+            pk[0][3].rsplit("/", 1)[-1] if same else pkf + " and its older copies", pk[0][0], pk[-1][0][11:] if pk[-1][0][:10] == pk[0][0][:10] else pk[-1][0],
+            ("lines %s–%s" % (fmt_n(pk[0][4]), fmt_n(pk[-1][4]))) if same and len(pk) > 1 else "line %s" % fmt_n(pk[0][4]) if same else "from %s line %s" % (pk[0][3].rsplit("/", 1)[-1], fmt_n(pk[0][4])))
+        c3.append((how, pk[0][3], pk[0][4]))
+        if r.get("shared", 1) > 1:
+            c3.append(("%d transactions started at %s: their lines are divided in the order of their IDs, by the Altered count" % (r["shared"], B[11:]), None, 0))
+        elif r.get("amb"):
+            c3.append(("%s of them in the minute the next transaction started: given to this one by order and by the Altered count" % plural(r["amb"], "line is", "lines are"), None, 0))
+        links.append(("%s line %d (its first package)" % (pk[0][3].rsplit("/", 1)[-1], pk[0][4]), pk[0][3], pk[0][4]))
+    if r["state"] in ("ok", "none") and r["altered"] is not None:
+        n, alt = r["count"], r["altered"]
+        if n == alt:
+            c3.append(("%s: the same as Altered" % plural(n, "package"), None, 0))
+        else:
+            why = []
+            if "*" in r["flags"]:
+                why.append("the transaction was aborted")
+            if first and first[:16] >= B and r["state"] == "ok" and pk and pk[0][0] == first:
+                why.append("%s starts inside this transaction" % pkf)
+            if r.get("shared", 1) > 1:
+                why.append("it shares its minute with another transaction")
+            if log.get("yum"):
+                why.append("yum.log has one line for an update, which yum may count twice")
+            c3.append(("%s in %s against Altered %s: %s %s%s" % (plural(n, "package line"), pkf, fmt_n(alt), fmt_n(abs(n - alt)), "more" if n > alt else "fewer",
+                                                              (" (" + "; ".join(why) + ")") if why else "; this report does not show why"), None, 0))
+    for g in ("installed", "upgraded", "downgraded", "reinstalled", "removed", "obsoleted"):
+        names = (r.get("groups") or {}).get(g) or []
+        if names:
+            c3.append(("%s (%s): %s%s" % (g, fmt_n(len(names)), ", ".join(names[:DNF_PKG_SHOW]), (" … and %s more" % fmt_n(len(names) - DNF_PKG_SHOW)) if len(names) > DNF_PKG_SHOW else ""), None, 0))
+    return {"id": r["id"], "head": "transaction %d · %s" % (r["id"], B), "secs": [("command or cause", c1), ("result", c2), ("packages", c3)], "links": links}
 
 
 # satellite-maintain commands that only look: they change nothing on the host, so they are counted, not listed
 _INST_LOOK = ("--help", "-h", "--full-help", "--version", "--list-scenarios", "--noop", "-n")
+
+
+def short_installer_args(al, width=220):
+    """An installer argument list for one line: every option kept (they say what the run changed), secrets masked, long
+    values shortened (a path to its file name, a URL to scheme and host); when still too long, values go before options."""
+    al = [mask_secrets(x) for x in al]
+    pairs, i = [], 0
+    while i < len(al):
+        o = al[i]
+        if o.startswith("-") and i + 1 < len(al) and not al[i + 1].startswith("--"):
+            pairs.append((o, al[i + 1]))
+            i += 2
+        else:
+            pairs.append((o, None))
+            i += 1
+
+    pairs = [(o, "********" if v is not None and re.search(r"(?i)pass|secret|token|key\b", o) and not v.startswith("/") and v.strip("\"'") else v) for o, v in pairs]
+
+    def short(v):
+        m = re.match(r"^(\w+://[^/\s]+)", v)
+        if m:
+            return m.group(1) + ("/…" if len(v) > len(m.group(1)) + 1 else "")
+        if "/" in v and len(v) > 24:
+            return "…/" + v.rstrip("/").rsplit("/", 1)[-1]
+        return v if len(v) <= 30 else v[:28] + "…"
+    full = " ".join(o if v is None else "%s %s" % (o, short(v)) for o, v in pairs)
+    if len(full) <= width:
+        return full
+    # too long: values stay only where they say what the run was for (scenario, a URL, the certificates tarball)
+    key = lambda o, v: v is not None and (o in ("--scenario", "--certs-tar-file") or "url" in o or "://" in v)
+    mid = " ".join("%s %s" % (o, short(v)) if key(o, v) else o for o, v in pairs)
+    if len(mid) <= width:
+        return mid
+    bare = " ".join(o for o, _ in pairs)
+    return bare if len(bare) <= width else cut_words(bare, width)
 
 
 def installer_args(line):
@@ -4577,11 +7825,20 @@ def recent_changes(t, ctx):
                 desc += " (%s package%s)" % (altered, "" if altered == "1" else "s")
             if w:
                 ev.append((w, desc, rel.rsplit("/", 1)[-1], rel, l))
-    text, rel = t.read(INSTALLER, tail=True, limit=LOG_READ)
     ilooks = []
-    if text is not None:
+    for rel in installer_files(t, ctx):          # every installer log and its dated copies: each holds runs
+        try:
+            if COMPRESSED.search(rel):
+                with open_log(os.path.join(t.root, rel)) as fh:
+                    text = fh.read(LOG_READ).decode("utf-8", "replace")
+            else:
+                text, _ = t.read([rel], tail=True, limit=LOG_READ)
+        except Exception:
+            text = None
+        if text is None:
+            continue
         hit = False
-        prog = rel.rsplit("/", 1)[-1].replace(".log", "-installer")
+        prog = rel.rsplit("/", 1)[-1].split(".", 1)[0] + "-installer"
         for l in text.splitlines():
             if "Running installer with" not in l:
                 continue
@@ -4590,8 +7847,9 @@ def recent_changes(t, ctx):
                 continue
             if "Running installer with args" in l:
                 al = installer_args(l)
-                args = " ".join(al) or re.sub(r"^.*Running installer with args\s*", "", l)
-                e = (w, "%s %s" % (prog, args[:70]), rel.rsplit("/", 1)[-1], rel, l)
+                # 'args [[]]' is a run started with no arguments: said in words, not as the empty list the log prints
+                args = short_installer_args(al) if al else "(no arguments)" if re.search(r"with args\s*\[\s*\[\s*\]\s*\]\s*$", l) else re.sub(r"^.*Running installer with args\s*", "", l)[:70]
+                e = (w, "%s %s" % (prog, args), rel.rsplit("/", 1)[-1], rel, l)
                 if installer_looks(al):
                     ilooks.append(e)
             elif "log based terminal output" in l:          # the other line a run starts with; some runs log only this one
@@ -4610,8 +7868,8 @@ def recent_changes(t, ctx):
         if hit:
             srcs.append(rel)
     looks = 0
-    text, rel = t.read(["var/log/foreman-maintain/foreman-maintain.log"], tail=True, limit=LOG_READ)
-    if text is not None:
+    chunks, _, _ = read_log_family(t, ["var/log/foreman-maintain/foreman-maintain.log"], ctx)
+    for rel, text in chunks:             # the current log and its rotated copies: a failed update is often in an older one
         hit = False
         for l in text.splitlines():
             m = re.search(r"maintain command with arguments \[(.*)\]", l)
@@ -4622,18 +7880,26 @@ def recent_changes(t, ctx):
                     looks += 1
                     hit = True
                 elif w:
-                    ev.append((w, "satellite-maintain %s" % args[:70], "foreman-maintain.log", rel, l))
+                    ev.append((w, "satellite-maintain %s" % args[:70], rel.rsplit("/", 1)[-1], rel, l))
                     hit = True
         if hit:
             srcs.append(rel)
-    text, rel = t.read(BOOTS)
-    if text is not None:
-        srcs.append(rel)
-        for l in text.splitlines():
-            m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", l)
-            w = parse_when(m.group(1)) if m else None
-            if w:
-                ev.append((w, "boot", rel.rsplit("/", 1)[-1], rel, l))
+    if ctx.get("containerized"):         # 6.20: foremanctl deploys Satellite (no installer): its deploy runs are the changes
+        for r in foremanctl_runs(t):
+            w = parse_when(r["start"])
+            if r["kind"] != "deploy" or not w:
+                continue
+            rc = r["recap"]
+            ev.append((w, "foremanctl deploy: %s%s" % (cut_words(clean(r["plays"][0], 200), 70), (" · failed=%d" % rc["failed"] if rc["failed"] or rc["unreachable"] else " · ok=%d changed=%d" % (rc["ok"], rc["changed"]))
+                                                       if rc else " · no PLAY RECAP"), r["rel"].rsplit("/", 1)[-1], r["rel"], r["raw"]))
+            if r["rel"] not in srcs:
+                srcs.append(r["rel"])
+    brows, rel, bnote = boot_rows(t, ctx)
+    if rel is not None or brows:
+        for w, label, r, l in brows:
+            if r not in srcs and r in (rel, "proc/stat"):
+                srcs.append(r)
+            ev.append((w, label, r.rsplit("/", 1)[-1], r, l))
     else:
         text, rel = t.read(["last", "sos_commands/login/last_-F", "sos_commands/login/last"])
         if text is not None:
@@ -4644,25 +7910,34 @@ def recent_changes(t, ctx):
                     w = parse_when("Mon " + m.group(1)) if m else None
                     if w:
                         ev.append((w, "boot", rel.rsplit("/", 1)[-1], rel, l))
-    cmd = "; ".join(("grep -E 'Running installer with (args|log based)' %s" if x in INSTALLER else "grep 'command with arguments' %s" if "maintain" in x else "cat %s") % x
-                    for x in (srcs or [HISTORY[0], INSTALLER[0], "var/log/foreman-maintain/foreman-maintain.log", BOOTS[0]]))
+    inst0 = installer_cands(t, ctx)[0]
+    cmd = "; ".join(("grep -E 'Running installer with (args|log based)' %s" if x in INSTALLER else "zgrep 'command with arguments' %s" if "maintain" in x else
+                     "grep -E 'PLAY \\[|PLAY RECAP' %s" if x.startswith("var/log/foremanctl/") else "cat %s") % x
+                    for x in (srcs or [HISTORY[0], inst0, "var/log/foreman-maintain/foreman-maintain.log", BOOTS[0]]))
     if not srcs:
         return block("recent changes: packages, installer, satellite-maintain, boots", cmd, approx=True,
-                     missing=[HISTORY[0], INSTALLER[0], "var/log/foreman-maintain/foreman-maintain.log", BOOTS[0]])
+                     missing=[HISTORY[0], inst0, "var/log/foreman-maintain/foreman-maintain.log", BOOTS[0]])
     ev.sort(key=lambda e: e[0])
     t._events = ev                               # for the configuration files changed, which says which change each file came with
     shown = ev[-15:][::-1]                       # newest first
-    lines = ["%s  %-62s %s" % (w.strftime("%Y-%m-%d %H:%M"), d[:62], f) for w, d, f, _, _ in shown]
+    # installer runs keep their whole (already shortened) argument list: the option that matters is often the last one
+    dw = max([62] + [min(len(d), RECENT_DESC) for _, d, _, _, _ in shown if "-installer " not in d])
+    lines = ["%s  %-*s %s" % (w.strftime("%Y-%m-%d %H:%M"), dw, d if "-installer " in d else cut_words(d, RECENT_DESC), f) for w, d, f, _, _ in shown]
     note = ("%d changes · showing the newest 15" % len(ev)) if len(ev) > 15 else ""
     if ilooks:
         note = (note + " · " if note else "") + "%s that %s nothing left out (%s)" % (
             plural(len(ilooks), "installer run"), "changes" if len(ilooks) == 1 else "change", ", ".join(sorted(set(" ".join(installer_args(e[4])) for e in ilooks)))[:60])
     if looks:
         note = (note + " · " if note else "") + "%s that only look left out (service status, health check, update check, report)" % plural(looks, "satellite-maintain run")
-    return block("recent changes: packages, installer, satellite-maintain, boots (newest first)", cmd, lines, srcs, approx=True,
-                 note=note, empty="(no dated events in these files)", refs=[{"rel": r, "raw": raw, "q": ""} for _, _, _, r, raw in shown])
+    if bnote:
+        note = (note + " · " if note else "") + bnote
+    b = block("recent changes: packages, installer, satellite-maintain, boots (newest first)", cmd, lines, srcs, approx=True,
+              note=note, empty="(no dated events in these files)", refs=[None if COMPRESSED.search(r) else {"rel": r, "raw": raw, "q": ""} for _, _, _, r, raw in shown])
+    b["dtx"] = "recent"                         # the page: a 'package transaction N' row opens what it ran and changed
+    return b
 
 
+RECENT_DESC = 110        # "recent changes": a description longer than this is cut at a word, with '…'
 CONF_DAYS = 7            # configuration files changed this many days before collection
 CONF_FILES = 20          # more than this: one row per folder, the files in a closed block
 CONF_DIFF_BYTES = 512 * 1024
@@ -4683,26 +7958,49 @@ _CONF_AUTO_NAME = [("rhsm/facts/", "rhsm facts"), ("insights-client/", "insights
                    ("ld.so.cache", "ld.so.cache"), ("machine-id", "machine-id"), (".updated", ".updated"), ("lvm/", "LVM metadata copies"), ("tuned/", "tuned state")]
 
 
-def conf_cause(epoch_utc, off, events):
+def conf_cause(epoch_utc, off, events, deploys=None):
     """The recorded change a file's change time falls in with: an installer or satellite-maintain run up to 90 minutes
-    before it, or a package transaction up to 10 minutes either side. '' when none."""
+    before it, or a package transaction up to 10 minutes either side. '' when none. deploys (6.20): [(start, end)] of
+    the foremanctl deploy runs; a file changed between a run's first and last line came with that run, whatever
+    package transaction the run itself made on the way."""
     if not events:
         return ""
     when = _EPOCH + datetime.timedelta(seconds=epoch_utc, minutes=off or 0)        # host clock, as the events are
+    for a, b in deploys or []:
+        if a - datetime.timedelta(minutes=1) <= when <= b + datetime.timedelta(minutes=2):
+            return "foremanctl deploy %s" % a.strftime("%H:%M")
     best = None
     for w, desc, _, _, _ in events:
         d = (when - w).total_seconds()
         if desc.startswith("package transaction"):
             ok = -600 <= d <= 600
             what = "package transaction %s" % w.strftime("%H:%M")
-        elif desc == "boot":
+        elif desc.startswith(("boot", "journal starts")):
             continue
         else:
             ok = -120 <= d <= 5400
-            what = ("installer run %s" if "installer" in desc else "satellite-maintain run %s") % w.strftime("%H:%M")
+            what = ("foremanctl deploy %s" if desc.startswith("foremanctl deploy") else "installer run %s" if "installer" in desc else "satellite-maintain run %s") % w.strftime("%H:%M")
         if ok and (best is None or abs(d) < best[0]):
             best = (abs(d), what)
     return best[1] if best else ""
+
+
+# A diff of a file that keeps password hashes must not print them: the password history (opasswd: user:uid:count:hash,hash…),
+# shadow and gshadow (name:hash:…), and a crypt hash ($6$salt$hash, $y$…) on a changed line of any other file.
+_HASH_FILES = re.compile(r"(?:^|/)(opasswd|shadow|gshadow)(?:[-.~][^/]*)?$")
+_CRYPT_HASH = re.compile(r"\$(?:[0-9][a-z]?|y|gy|sha[0-9]+|argon2[a-z]*)\$[./A-Za-z0-9$=,+-]{8,}")
+
+
+def mask_hash_fields(rel, line):
+    """One line of a unified diff with its password hashes replaced by ********; the account names and the other fields stay."""
+    m = _HASH_FILES.search(rel or "")
+    if m and line[:1] in ("+", "-", " ") and not line.startswith(("---", "+++")):
+        f = line[1:].split(":")
+        k = 3 if m.group(1) == "opasswd" else 1
+        if len(f) > k and f[k].strip() not in ("", "*", "!", "!!", "x"):
+            f[k] = "********"
+            line = line[:1] + ":".join(f)
+    return _CRYPT_HASH.sub("********", line)
 
 
 def conf_changes(t, ctx):
@@ -4720,8 +8018,11 @@ def conf_changes(t, ctx):
     off = ctx.get("utc_offset")
     end = (ref - _EPOCH - datetime.timedelta(minutes=off or 0)).total_seconds()      # collection, seconds since 1970 UTC
     start = end - CONF_DAYS * 86400
-    mt = {}
+    mt, links = {}, 0
     for r, full in etc:
+        if os.path.islink(full):            # a link is not a file of its own: its target is listed where it is (find -type f)
+            links += 1
+            continue
         try:
             st = os.stat(full)
         except OSError:
@@ -4729,7 +8030,7 @@ def conf_changes(t, ctx):
         mt[r] = (st.st_mtime, st.st_size)
     if not mt:
         return None
-    res = {"rows": [], "total": len(mt), "kept": True, "why": "", "start": start, "end": end, "off": off}
+    res = {"rows": [], "total": len(mt), "links": links, "kept": True, "why": "", "start": start, "end": end, "off": off}
     minutes = {}
     for m, _ in mt.values():
         minutes[int(m // 60)] = minutes.get(int(m // 60), 0) + 1
@@ -4791,11 +8092,19 @@ def config_changes(t, ctx):
         return []
     off = c["off"]
     tz = ("host time, " + offset_text(off, ctx.get("tz", ""))) if off is not None else "UTC: the report holds no offset"
-    note = "%s of %s files under etc/ · change time as the archive kept it (%s)" % (fmt_n(len(rows)), fmt_n(c["total"]), tz)
+    note = "%s of %s files under etc/%s · change time as the archive kept it (%s)" % (
+        fmt_n(len(rows)), fmt_n(c["total"]), (" (%s not counted: a link is not a file of its own)" % plural(c["links"], "symbolic link")) if c.get("links") else "", tz)
+    pw = max([50] + [min(len(x[1]), 110) for x in rows])          # the path column is as wide as the longest path listed
 
     if not hasattr(t, "_events"):
         recent_changes(t, ctx)
     events = getattr(t, "_events", [])
+    deploys = []
+    if ctx.get("containerized"):         # 6.20: each deploy run's first and last line
+        for r in foremanctl_runs(t):
+            a, b = parse_when(r["start"]), parse_when(r["end"])
+            if r["kind"] == "deploy" and a and b:
+                deploys.append((a, b))
     auto = [x for x in rows if _CONF_AUTO.match(x[1])]
     rows = [x for x in rows if not _CONF_AUTO.match(x[1])]
     if auto:
@@ -4804,16 +8113,20 @@ def config_changes(t, ctx):
         return []
 
     def file_line(m, r, size, copies):
-        cause = conf_cause(m, off, events)
-        tag = ("with " + cause) if cause else ("no installer run, satellite-maintain run or package transaction near" if events else "")
-        return ("%s  %9s  %-50s %s" % (conf_when(m, off), fmt_n(size), r, "  ".join(x for x in (tag, _conf_copy_text(copies)) if x))).rstrip()
+        cause = conf_cause(m, off, events, deploys)
+        tag = ("with " + cause) if cause else (("no foremanctl deploy or package transaction near" if ctx.get("containerized") else
+                                                "no installer run, satellite-maintain run or package transaction near") if events else "")
+        return ("%s  %9s  %-*s %s" % (conf_when(m, off), fmt_n(size), pw, r, "  ".join(x for x in (tag, _conf_copy_text(copies)) if x))).rstrip()
 
     def auto_line():
         cnt = {}
         for _, r, _, _ in auto:
             nm = next((n for k, n in _CONF_AUTO_NAME if k in r), r)
             cnt[nm] = cnt.get(nm, 0) + 1
-        return "+ %s rewritten by programs on their own: %s" % (fmt_n(len(auto)), ", ".join("%s%s" % (n, (" (%d)" % k) if k > 1 else "") for n, k in cnt.items()))
+        extra = redhat_repo_untracked(t) if any("redhat.repo" in r for _, r, _, _ in auto) else None
+        warn = (" · but redhat.repo also holds %s subscription-manager did not write (it keeps them on every rewrite): "
+                "see 'content for another RHEL major release'" % plural(len(extra), "section")) if extra else ""
+        return "+ %s rewritten by programs on their own: %s%s" % (fmt_n(len(auto)), ", ".join("%s%s" % (n, (" (%d)" % k) if k > 1 else "") for n, k in cnt.items()), warn)
 
     out = []
     if len(rows) <= CONF_FILES:
@@ -4863,7 +8176,7 @@ def config_changes(t, ctx):
             if len(a) * len(b_) > CONF_DIFF_CELLS or _time.time() - t0 > CONF_DIFF_SECONDS:
                 big.append("diff -u %s %s" % (cp, r))
                 break
-            d = list(difflib.unified_diff(a, b_, cp, r, lineterm=""))
+            d = [mask_hash_fields(r, x) for x in difflib.unified_diff(a, b_, cp, r, lineterm="")]
             if d:
                 diff.extend(d)
                 cmds.append("diff -u %s %s" % (cp, r))
@@ -4872,7 +8185,7 @@ def config_changes(t, ctx):
     if diff or big:
         shown, more = upto(diff)
         out.append(fold(block("what changed: configuration files against their earlier copy in the report (newest first)", "; ".join(cmds + big), shown, srcs[:20],
-                              approx=True, note=join_notes(plural(len(cmds), "file"), more,
+                              approx=True, note=join_notes(plural(len(cmds), "file"), more, "password hashes are shown as ********" if any("********" in x for x in shown) else "",
                                                            big and ("not compared here, too long: %s (run the command)" % ", ".join(c.rsplit(" ", 1)[1] for c in big[:5]))),
                               empty="(the files are too long to compare here: run the command)")))
     return out
@@ -4993,11 +8306,12 @@ def unit_events(t, ctx):
         how = " · ".join("%s ×%s" % (k, fmt_n(n)) for k, n in sorted(u["how"].items(), key=lambda kv: (-kv[1], kv[0])))
         rows.append((u["last"], name, fails, restarts, how, u["raw"]))
     rows.sort(key=lambda r: (r[0] or datetime.datetime.min, r[1]), reverse=True)
-    cmd = "grep -E '%s' %s | grep -oE '[^ ]+\\.(service|socket|mount|swap|timer|path|automount)' | sort | uniq -c" % (pat, rel)
+    # per unit, the two lines the FAILED and RESTARTS columns count (systemd of RHEL 8 and later writes them so)
+    cmd = "grep -E '%s' %s | grep -oE '[^ ]+\\.(service|socket|mount|swap|timer|path|automount): (Failed with result|Scheduled restart job)' | sort | uniq -c" % (pat, rel)
     note = join_notes(plural(len(rows), "unit"), span and ("%s: %s" % (rel.rsplit("/", 1)[-1], span)), "the end of the file was read" if cut else "")
     if not rows:
         return [block(title, cmd, [], [rel], approx=True, learn="systemctl",
-                      empty="(no unit failed or was restarted by systemd in %s)" % rel.rsplit("/", 1)[-1])]
+                      empty="(no unit failed or was restarted by systemd in %s%s)" % (rel.rsplit("/", 1)[-1], (": %s, %s" % (plural(nlines(text), "line"), span)) if span else ""))]
     lines = ["%-16s  %6s  %8s  %-40s %s" % ("LAST EVENT", "FAILED", "RESTARTS", "UNIT", "HOW IT ENDED")]
     lines += ["%-16s  %6s  %8s  %-40s %s" % (w.strftime("%Y-%m-%d %H:%M") if w else "?", fmt_n(f), fmt_n(r), n, h) for w, n, f, r, h, _ in rows]
     out = [block(title, cmd, lines, [rel], approx=True, learn="systemctl", note=note,
@@ -5083,7 +8397,7 @@ def raw_refs(rel, pairs, ex, q=None):
     for k, _ in pairs:
         v = ex.get(k)
         r, raw = v if isinstance(v, tuple) else (rel, v)
-        out.append({"rel": r, "raw": raw, "q": q(k) if q else k})
+        out.append(None if r and COMPRESSED.search(r) else {"rel": r, "raw": raw, "q": q(k) if q else k})     # a compressed copy cannot be opened at the line
     return out
 
 
@@ -5349,6 +8663,14 @@ def build_report(t, ctx, progress=None, parallel=True):
                        "blocks": na_section("only on a %s; this host is %s (%s)" % ({"satcap": "Satellite or Capsule", "satellite": "Satellite"}[scope], ctx["role"], ctx.get("role_why", "")))}
             continue
         secs[i] = {"num": num, "id": sid, "title": title, "blocks": done[i], "na": False}
+    if ctx.get("containerized"):                   # 22 Containers & deploy: only on Satellite 6.20 and later, after 20 (21 is --diff)
+        try:
+            blocks = s22_containers(t, ctx)
+        except Exception as e:
+            import traceback
+            blocks = [block("this section failed to build", None, traceback.format_exc().strip().splitlines()[-4:], note="sosview bug: %s: %s" % (type(e).__name__, e))]
+        _note_facts(t, blocks)
+        secs.append({"num": "22", "id": "containers", "title": "Containers & deploy", "blocks": blocks, "na": False})
     resolve_refs(t, secs)
     return secs
 
@@ -5430,7 +8752,7 @@ def diff_section(t, ctx, ot, octx, other_name):
         "%-12s %-40s %s" % ("OS", ctx["os"][:40], octx["os"]),
         "%-12s %-40s %s" % ("kernel", ctx["kernel"], octx["kernel"]),
         "%-12s %-40s %s" % ("sos", ctx["sos_version"], octx["sos_version"])], [], approx=True,
-        note="" if ctx["hostname"] == octx["hostname"] else "the host names differ: --diff is meant for two reports of the same host")]
+        note=diff_host_note(*((octx["hostname"], ctx["hostname"]) if ref_time(octx) <= ref_time(ctx) else (ctx["hostname"], octx["hostname"]))))]
     ra, rb = _rpms(t), _rpms(ot)
     if ra and rb:
         rows = []
@@ -5452,7 +8774,13 @@ def diff_section(t, ctx, ot, octx, other_name):
                      ["+ " + r for r in sorted(ea - eb)] + ["- " + r for r in sorted(eb - ea)], ["etc/yum.repos.d/redhat.repo"], approx=True,
                      empty="(the same repositories are enabled)"))
     for title, cands, keep in (("installer answers", ANSWERS, None), ("custom-hiera.yaml", ["etc/foreman-installer/custom-hiera.yaml"], None),
-                               ("postgresql.conf settings", PG_CONF, r"^\s*[a-z_.]+\s*="), ("/etc/hosts", ["etc/hosts"], None), ("/etc/resolv.conf", ["etc/resolv.conf"], None),
+                               ("postgresql.conf settings", PG_CONF + PG_CONF_620, r"^\s*[a-z_.]+\s*="),
+                               # Satellite 6.20 only (neither file is in an older report): what foremanctl deployed with, and the sizes it gave the containers
+                               ("foremanctl parameters", ["var/lib/foremanctl/parameters.yaml"], r"^(?!.*(?i:password|secret|token))"),
+                               ("foreman container unit", ["etc/containers/systemd/foreman.container"], r"^(?!\s*Secret=)(?!.*(?i:password|token))"),
+                               ("postgresql container unit", ["etc/containers/systemd/postgresql.container"], r"^(?!\s*Secret=)(?!.*(?i:password|token))"),
+                               ("pulp-api container unit", ["etc/containers/systemd/pulp-api.container"], r"^(?!\s*Secret=)(?!.*(?i:password|token))"),
+                               ("/etc/hosts", ["etc/hosts"], None), ("/etc/resolv.conf", ["etc/resolv.conf"], None),
                                ("sysctl.conf", ["etc/sysctl.conf"], None),
                                ("rhsm.conf: where the host registers", ["etc/rhsm/rhsm.conf"], r"^\s*(hostname|prefix|port|baseurl|repo_ca_cert|proxy_\w+|insecure)\s*=")):
         la, rel = _conf_lines(t, cands, keep)
@@ -5520,6 +8848,10 @@ def diff_section(t, ctx, ot, octx, other_name):
 
 
 TIMELINE_DAYS = 7
+_TL_OPTIONAL = ("production.log FATAL lines", "user-session unit failures (events)")
+
+
+_ACC_STAMP = re.compile(r"\[\d\d/\w{3}/\d{4}:\d\d:\d\d:\d\d[^\]]*\]")      # [02/Nov/2026:14:01:30 +0000]
 
 
 def report_timeline(t, ctx, days=TIMELINE_DAYS):
@@ -5533,49 +8865,171 @@ def report_timeline(t, ctx, days=TIMELINE_DAYS):
     ref = ref_time(ctx)
     lanes = []
 
-    def lane(label, cands, lits, pat, q=None, largest=False, kind="count"):
+    def lane(label, cands, lits, pat, q=None, largest=False, kind="count", stamp=None, family=False, stream=False, files=None, j620=None, keep=None):
         """lits: literal strings one of which every matching line contains (found with str.find, fast);
-        pat: the regex the line must then match."""
-        text, rel = t.read(cands, tail=True, limit=LOG_READ, largest=largest)
-        if text is None:
-            return
-        starts = set()
-        for lit in lits:
-            pos = text.find(lit)
-            while pos >= 0:
-                ls = text.rfind("\n", 0, pos) + 1
-                starts.add(ls)
-                le = text.find("\n", pos)
-                pos = text.find(lit, le if le >= 0 else len(text))
+        pat: the regex the line must then match. stamp: where a line's time is, when it does not start the line
+        (access logs start with the client address): lines are grouped by that text so each time is parsed once.
+        family: also read the rotated copies the window reaches (read_log_family); stream: read the whole current file
+        line by line instead of its last LOG_READ bytes; files: read exactly these files (whole, compressed or not).
+        The lane keeps 'from': the first hour its files cover, so days before it show as not covered, not as none."""
         rx = re.compile(pat)
-        bins, total, seen = {}, 0, {}
-        for ls in starts:
-            le = text.find("\n", ls)
-            l = text[ls:le if le >= 0 else len(text)]
+        bins, seen, tot = {}, {}, [0]
+        first = [None]
+
+        def count(l):
             if not rx.search(l):
-                continue
-            key = l[:19]                       # lines logged in the same second share a time: parse it once
+                return
+            if stamp is None:
+                key = l[:19]                   # lines logged in the same second share a time: parse it once
+            else:
+                ms = stamp.search(l, 0, 300)
+                key = ms.group(0) if ms else l[:100]
             if key in seen:
                 w = seen[key]
             else:
-                w = seen[key] = parse_when(l[:100], ref)
+                w = seen[key] = parse_when(l[:100] if stamp is None else key, ref)
             if w is None or w < start or w >= end:
-                continue
+                return
             k = int((w - start).total_seconds() // 3600)
             bins[k] = bins.get(k, 0) + 1
-            total += 1
-        lanes.append({"label": label, "src": rel, "q": q if q is not None else pat, "kind": kind, "bins": bins, "total": total})
+            tot[0] += 1
 
-    lane("production.log error lines", PROD, ["[E|", "ERROR", "FATAL"], r"\[E\||\bERROR\b|\bFATAL\b")
-    lane("proxy.log error lines", PROXY_LOG, ["[E]", "[F]", "ERROR", "FATAL"], r"\[[EF]\]|\bERROR\b|\bFATAL\b")
-    lane("candlepin.log ERROR lines", ["var/log/candlepin/candlepin.log"], [" ERROR "], r" ERROR ")
-    lane("pulpcore error lines", JOURNAL, ["pulpcore"], r"pulpcore.*(?:\bERROR\b|\w+Error\b|Exception\b)", largest=True)
-    lane("httpd 5xx responses", ACCESS, ['" 5'], r'" 5\d\d ', q=r'" 5[0-9]{2} ')
-    lane("out-of-memory kills", LOGS, ["Out of memory", "oom-kill:"], r"Out of memory|oom-kill:", largest=True, kind="event")
-    lane("units that failed", LOGS, ["Failed with result", "entered failed state"], r"Failed with result|entered failed state", largest=True, kind="event")
-    lane("installer runs", INSTALLER, ["Running installer with args"], r"Running installer with args", kind="event")
-    lane("package transactions", ["var/log/dnf.rpm.log", "var/log/yum.log"], ["Install", "Upgrade", "Erase", "Updated"],
-         r"\b(?:Install|Upgrade|Erase|Installed|Updated|Erased|Upgraded)\b", kind="event")
+        def scan(text):
+            starts = set()
+            for lit in lits:
+                pos = text.find(lit)
+                while pos >= 0:
+                    ls = text.rfind("\n", 0, pos) + 1
+                    starts.add(ls)
+                    le = text.find("\n", pos)
+                    pos = text.find(lit, le if le >= 0 else len(text))
+            for ls in starts:
+                le = text.find("\n", ls)
+                l = text[ls:le if le >= 0 else len(text)]
+                if keep is not None and not keep(l, _next_lines(text, le) if le >= 0 else []):       # keep(line, the lines after it): a rule a pattern cannot say
+                    continue
+                count(l)
+
+        def head_time(text):
+            for l in text[:20000].splitlines()[:200]:
+                ms = stamp.search(l, 0, 300) if stamp is not None else None
+                w = parse_when(ms.group(0) if ms else l[:100], ref)
+                if w:
+                    return w
+            return None
+        lnote, src, read = "counted in the %d days shown" % days, None, []
+        # 6.20 without the 6.19 log: its lines in the journal (or messages), by the journal's own time, which is the host's
+        jj = j620_read(t, ctx, j620) if j620 and ctx.get("containerized") and t.first(cands) is None else None
+        if jj is not None:
+            if not jj["n"]:
+                return
+            scan(jj["raw"])
+            src, first[0] = jj["rel"], jj["first"]
+            lnote += ", from the %s lines of %s (6.20)" % (J620_LABEL.get(j620, J620[j620][2]), jj["rel"].rsplit("/", 1)[-1])
+        elif stream or files:
+            paths = files if files else [next((c for c in cands if t.exists(c)), None)]
+            paths = [p for p in paths if p]
+            if not paths:
+                return
+            blits = [x.encode() for x in lits]
+            for p in paths:
+                try:
+                    with open_log(os.path.join(t.root, p)) as fh:
+                        head = True
+                        for raw in fh:
+                            if head:
+                                w0 = head_time(raw.decode("utf-8", "replace"))
+                                if w0 and (first[0] is None or w0 < first[0]):
+                                    first[0] = w0
+                                head = False
+                            if any(b in raw for b in blits):
+                                count(raw.decode("utf-8", "replace").rstrip("\n"))
+                    read.append(p)
+                except Exception:
+                    continue
+            src = paths[0]
+            if len(read) > 1:
+                lnote += ", from %s" % plural(len(read), "file")
+        elif family:
+            chunks, _, cov = read_log_family(t, cands, ctx, since=start)
+            if not chunks:
+                return
+            for r, tx in chunks:
+                scan(tx)
+                read.append(r)
+            w0 = head_time(chunks[-1][1])
+            first[0] = w0
+            src = chunks[0][0]
+            if t.tailed(chunks[-1][0]) or len(chunks[-1][1]) >= LOG_READ:
+                first[0] = None
+            if len(chunks) > 1:
+                lnote += ", from %s (rotated copies included)" % plural(len(chunks), "file")
+        else:
+            text, rel = t.read(cands, tail=True, limit=LOG_READ, largest=largest)
+            if text is None:
+                return
+            src = rel
+            scan(text)
+            if t.size(rel) > LOG_READ:
+                lnote += ", from the last %d MB of %s" % (LOG_READ >> 20, rel.rsplit("/", 1)[-1])
+                first[0] = head_time(text[text.find("\n") + 1:])
+            else:
+                first[0] = head_time(text)
+        fr = None
+        if first[0] is not None and first[0] > start:
+            fr = int((first[0] - start).total_seconds() // 3600)
+        if not tot[0] and label in _TL_OPTIONAL:          # extra rows only when they have something
+            return
+        lanes.append({"label": label, "src": src, "q": q if q is not None else pat, "kind": kind, "bins": bins, "total": tot[0], "note": lnote, "from": fr,
+                      "files": [f for f in (files or []) if f]})
+
+    lane("production.log error lines", PROD, ["[E|", "ERROR"], r"\[E\||\bERROR\b", family=True, j620="prod")
+    lane("production.log FATAL lines", PROD, ["[F|", "FATAL"], r"\[F\||\bFATAL\b", family=True, j620="prod")
+    if lanes and lanes[-1]["label"] == "production.log FATAL lines":
+        lanes[-1]["why"] = "Rails FATAL; section 13 says how many are requests for paths that do not exist (often a scanner) and from which addresses"
+        lanes[-1]["note"] = join_notes(lanes[-1]["note"], lanes[-1]["why"])
+    lane("proxy.log ERROR lines", PROXY_LOG, ["[E]", "[F]", "ERROR", "FATAL"], r"\[[EF]\]|\bERROR\b|\bFATAL\b", family=True, j620="proxy")
+    lane("candlepin.log ERROR lines", ["var/log/candlepin/candlepin.log"], [" ERROR "], r" ERROR ", family=True, j620="candlepin")
+    if ctx.get("containerized"):       # 6.20: the pulp containers' tags are pulp-api, pulp-content, pulp-worker-N
+        lane("pulpcore error lines", JOURNAL, ["pulpcore", "pulp-"], r"pulp(?:core|-api|-content|-worker).*(?:\bERROR\b|\bCRITICAL\b|\w+Error\b|Exception\b|\" 5\d\d )", largest=True,
+             keep=lambda l, nxt: pulp_error_620(l, nxt) if _PULP620_TAG.match(l) else True)
+        if lanes and lanes[-1]["label"] == "pulpcore error lines":
+            lanes[-1]["note"] = join_notes(lanes[-1]["note"], PULP_RULE_620)
+    else:
+        lane("pulpcore error lines", JOURNAL, ["pulpcore"], r"pulpcore.*(?:\bERROR\b|\w+Error\b|Exception\b)", largest=True)
+    lane("httpd 5xx responses", ACCESS, ['" 5'], r'" 5\d\d ', q=r'" 5[0-9]{2} ', stamp=_ACC_STAMP, stream=True, j620="httpd_access")
+    # one kill = one 'Killed process N (name)' line, as the issue check counts (the oom-kill: and 'invoked oom-killer' lines are the same kill)
+    lane("out-of-memory kills", LOGS, ["Killed process "], _KILL.pattern, largest=True, kind="event")
+    # systemd itself (systemd[1]) as in section 09; a user's own systemd instance logs its units separately
+    lane("unit failures (events)", LOGS, ["Failed with result", "entered failed state"], r"systemd\[1\]: .*(?:Failed with result|entered failed state)", largest=True, kind="event")
+    lane("user-session unit failures (events)", LOGS, ["Failed with result", "entered failed state"],
+         r"systemd\[(?!1\])\d+\]: .*(?:Failed with result|entered failed state)", largest=True, kind="event")
+    lane("installer runs", installer_cands(t, ctx), ["Running installer with args"], r"Running installer with args", kind="event", files=installer_files(t, ctx))
+    if ctx.get("containerized"):       # 6.20: no installer; a foremanctl run that ran plays ends with one PLAY RECAP line
+        fl = sorted(r for r in t.glob(FCTL_LOGS) if not ARCHIVE.search(r) and not COMPRESSED.search(r))
+        if fl:
+            fl = fl[-1:] + fl[:-1]                 # foremanctl.log, the current one, first
+            lane("foremanctl runs (deploy, health)", fl[:1], ["PLAY RECAP"], r"PLAY RECAP", kind="event", files=fl)
+            if lanes and lanes[-1]["label"].startswith("foremanctl runs"):
+                lanes[-1]["blk"] = "deploy runs"
+    hist, hrel = t.read(HISTORY)
+    hrows = [m for m in (_HIST_ROW.match(l) for l in (hist or "").splitlines()) if m]
+    if hrows:                  # one row per transaction, with its start time
+        hb, ht, hfirst = {}, 0, None
+        for m in hrows:
+            w = parse_when(m.group(3))
+            if w and (hfirst is None or w < hfirst):
+                hfirst = w
+            if w and start <= w < end:
+                k = int((w - start).total_seconds() // 3600)
+                hb[k] = hb.get(k, 0) + 1
+                ht += 1
+        lanes.append({"label": "package transactions", "src": hrel, "q": None, "kind": "event", "bins": hb, "total": ht,
+                      "note": "transactions in the dnf/yum history, by start time", "from": None,
+                      "blk": "package transactions (dnf"})         # an hour of this row goes to that block, with the hour's transactions marked
+    else:
+        lane("package changes (log lines)", ["var/log/dnf.rpm.log", "var/log/yum.log"], ["Install", "Upgrade", "Erase", "Updated"],
+             r"\b(?:Install|Upgrade|Erase|Installed|Updated|Erased|Upgraded)\b", kind="event")
     # configuration files: a row only on reports that kept the change times and have changes
     cc = conf_changes(t, ctx)
     if cc and cc["kept"] and cc["rows"]:
@@ -5598,7 +9052,7 @@ def report_timeline(t, ctx, days=TIMELINE_DAYS):
             for r in rows:
                 if not pick(r):
                     continue
-                w = parse_when((r.get(col) or "")[:19])
+                w = db_utc(r.get(col))
                 if w is None:
                     continue
                 w += shift
@@ -5609,17 +9063,18 @@ def report_timeline(t, ctx, days=TIMELINE_DAYS):
             lanes.append({"label": label, "src": rel, "q": None, "kind": "count", "bins": bins, "total": total,
                           "task": "started" if col == "started_at" else "ended"})
     # reboots: the start of each boot in the journal's boot list
-    bt, brel = t.read(BOOTS)
-    if bt:
+    brows, brel, _ = boot_rows(t, ctx)
+    if brows:
         bins, total = {}, 0
-        for l in bt.splitlines():
-            m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", l)
-            w = parse_when(m.group(1)) if m else None
-            if w and start <= w < end:
+        for w, label, _, _ in brows:
+            if label.startswith("boot") and start <= w < end:      # the journal's start is not a boot
                 k = int((w - start).total_seconds() // 3600)
                 bins[k] = bins.get(k, 0) + 1
                 total += 1
-        lanes.append({"label": "boots", "src": brel, "q": None, "kind": "event", "bins": bins, "total": total})
+        lanes.append({"label": "boots", "src": brel or brows[-1][2], "q": None, "kind": "event", "bins": bins, "total": total})
+    if ctx.get("containerized"):       # 6.20: the rows read from the journal say so (their blocks keep their identifiers)
+        for ln in lanes:
+            ln["label"] = LANES_620.get(ln["label"], ln["label"])
     return {"start": start.strftime("%Y-%m-%d %H:%M"), "end": end.strftime("%Y-%m-%d %H:%M"), "hours": nb, "lanes": lanes,
             "collected": int((ref - start).total_seconds() // 3600) if start <= ref < end else None,
             "last_day": (end - datetime.timedelta(days=1)).strftime("%Y-%m-%d"),
@@ -5639,7 +9094,11 @@ def timeline_text(tl):
         if not ln["total"]:
             continue
         per = [sum(n for k, n in ln["bins"].items() if k // 24 == d) for d in range(days)]
-        out.append("%-34s" % ln["label"][:34] + "".join(" %9s" % (fmt_n(n) if n else "·") for n in per))
+        fr = ln.get("from")
+        out.append("%-34s" % ln["label"][:34] + "".join(" %9s" % (fmt_n(n) if n else ("–" if fr is not None and (d + 1) * 24 <= fr else "·")) for d, n in enumerate(per)))
+    notes = ["%s: %s" % (ln["label"], ln["note"]) for ln in tl["lanes"] if ln["total"] and ("last %d MB" % (LOG_READ >> 20)) in (ln.get("note") or "")]
+    notes += ["%s: %s" % (ln["label"], ln["why"]) for ln in tl["lanes"] if ln["total"] and ln.get("why") and ("last %d MB" % (LOG_READ >> 20)) not in (ln.get("note") or "")]
+    out.append("· = none · – = the files read do not reach back to that day" + ("" if not notes else " · " + " · ".join(notes)))
     return out
 
 
@@ -5692,18 +9151,28 @@ def detect(t):
         ctx.update(role="satellite", role_why="no installed-rpms; etc/foreman-installer/scenarios.d/satellite.yaml or sos_commands/foreman/ is present")
     elif not rpms and (t.exists("etc/foreman-installer/scenarios.d/capsule.yaml") or t.exists("etc/foreman-proxy/settings.yml")):
         ctx.update(role="capsule", role_why="no installed-rpms; etc/foreman-installer/scenarios.d/capsule.yaml or etc/foreman-proxy/settings.yml is present")
-    else:
+    elif not detect_620(t, ctx, rpms):       # Satellite 6.20 and later: no satellite rpm, the products are container images
         ctx["role_why"] = "no satellite, capsule, foreman or foreman-proxy rpm" if rpms else "installed-rpms is not in this sosreport"
     # the window the main log covers
     ref = ref_time(ctx)
     head, hrel = t.read(LOGS, limit=64 * 1024, largest=True)
     if head and ref:
-        first = next((x for x in (parse_when(l, ref) for l in head.splitlines()[:200]) if x), None)
+        # only a time that starts the line: a first line that sos cut in the middle can hold a request's UTC stamp
+        def stamped(l):
+            return bool(_SYSLOG.match(l) or _ISO_START.match(l))
+        hl = head.splitlines()
+        while hl and not stamped(hl[0]) and len(hl) > 1:      # a cut first line (no time of its own at the start)
+            hl.pop(0)
+        head = "\n".join(hl)
+        first = next((x for x in (parse_when(l, ref, anchored=True) for l in hl[:200] if stamped(l)) if x), None)
         tl, _ = t.read([hrel], tail=True, limit=64 * 1024)
-        last = next((x for x in (parse_when(l, ref) for l in reversed((tl or "").splitlines()[-200:])) if x), None)
+        last = next((x for x in (parse_when(l, ref, anchored=True) for l in reversed((tl or "").splitlines()[-200:])) if x), None)
         whole, _ = t.read([hrel], tail=True, limit=LOG_READ)
         js = _JOURNAL_SPAN.search(head) or _JOURNAL_SPAN.search(tl or "")     # older journalctl prints its own span, with years
-        ys = syslog_years(whole or "", ref)
+        whole = whole or ""
+        if whole and not stamped(whole[:whole.find("\n") + 1 or len(whole)]):
+            whole = whole[whole.find("\n") + 1:]
+        ys = syslog_years(whole, ref)
         if js and parse_when(js.group(1)) and parse_when(js.group(2)):
             first, last = parse_when(js.group(1)), parse_when(js.group(2))
         elif ys and t.size(hrel) <= LOG_READ:
@@ -5711,10 +9180,18 @@ def detect(t):
         if first and last:
             fmt = "%b %d %H:%M" if first.year == last.year else "%Y-%m-%d %H:%M"
             ctx["log_window"] = "%s covers %s → %s" % (hrel.split("/")[-1], first.strftime(fmt), last.strftime(fmt))
+            back = _copies_back(t, hrel, ref)
+            if back and back < first:
+                older = getattr(t, "_copies_older", {}).get(hrel, 0)
+                ctx["log_window"] += " (checks read rotated copies back to %s%s)" % (back.strftime(fmt if back.year == last.year else "%Y-%m-%d %H:%M"),
+                                                                                  "; %s in the report not read" % plural(older, "older copy", "older copies") if older else "")
     t.ref = ref
     t._cache.clear()
     del t._cache_order[:]
     ctx.update(utc_offset(t))
+    bt, how = boot_time(t, ctx)
+    if bt is not None:
+        ctx["boot_time"], ctx["boot_how"] = bt, how
     rc, _ = t.read(["etc/rhsm/rhsm.conf"])
     if rc is not None:                      # where the host registers: the hosted service is the built-in default
         ctx["rhsm_host"] = (_rhsm_conf(rc).get("server", {}).get("hostname") or "subscription.rhsm.redhat.com").strip()
@@ -6662,11 +10139,29 @@ def request_story(t, ctx, rid, budget=60.0):
     # A UUID (a Pulp task, a host, a repository): every line that holds it, wherever it is.
     # the id itself is what is searched (a plain string: the fastest search there is); for a request id the lines
     # are then kept only where the id stands in one of the places above
-    d = search_files(t, rid, files, case=not uuid, context=0, budget=budget, per_file=20000, max_hits=60000)
+    c620 = bool(ctx.get("containerized"))
+    # 6.20: one line is in its unit's journal file, in the full journal and in var/log/messages; with the collection time
+    # the search counts it once, in the unit's file
+    d = search_files(t, rid, files, case=not uuid, context=0, budget=budget, per_file=20000, max_hits=60000, ref=ref_time(ctx) if c620 else None)
+    if c620:
+        # a long journal line comes back cut around the id, without the 'Mon DD HH:MM:SS host tag[pid]: ' it starts with:
+        # the tag and the journal's time are read from the line itself
+        for g in d.get("groups", []):
+            for l in g.get("lines", []):
+                if l[0] is not None and l[2] and not _J620_HEAD.match(l[1]) and re.search(r"(^|/)(messages|journalctl)[^/]*$", g["members"][l[3]]):
+                    try:
+                        _, rr = read_lines(os.path.join(t.root, g["members"][l[3]]), l[0] - 1, l[0])
+                    except (OSError, IOError, ValueError):
+                        rr = []
+                    if rr:
+                        l[1] = clean(rr[0], 1200)
     if not uuid:
         rx = re.compile(REQ_ANY % ((rid,) * 5))
+        hit = rx.search
+        if ctx.get("containerized"):            # 6.20: a journal line has 'Mon DD HH:MM:SS host tag[pid]: ' before what the program wrote
+            hit = lambda x: rx.search(x) or rx.search(_J620_TAGGED.sub("", x, 1))
         for g in d.get("groups", []):
-            g["lines"] = [l for l in g.get("lines", []) if l[0] is None or not l[2] or rx.search(l[1])]
+            g["lines"] = [l for l in g.get("lines", []) if l[0] is None or not l[2] or hit(l[1])]
             g["n"] = sum(1 for l in g["lines"] if l[0] is not None and l[2])
         d["groups"] = [g for g in d.get("groups", []) if g["n"]]
     groups = sorted(d.get("groups", []), key=lambda g: -g["n"])
@@ -6680,6 +10175,32 @@ def request_story(t, ctx, rid, budget=60.0):
     out["searched"] = d.get("files_scanned", 0)
     out["unscanned"] = len(d.get("unscanned") or [])
     main = None if uuid else next((g for g in groups if "production.log" in g["file"]), None)
+    if main is None and not uuid and ctx.get("containerized"):
+        # 6.20: there is no production.log; the request is told from the foreman container's lines in the journal (the
+        # log that has most of them). Those lines leave their group, which keeps what other programs wrote.
+        frx = re.compile(J620_PRE + r"foreman\[[0-9]+\]: ")
+        ref = ref_time(ctx)
+        best, bn = None, 0
+        for g in sorted(groups, key=lambda g: 0 if "_--unit_foreman" in g["file"] else 1):      # on a tie the foreman unit's own journal file
+            n = sum(1 for l in g["lines"] if l[0] is not None and l[2] and frx.match(l[1]))
+            if n > bn:
+                best, bn = g, n
+        if best is not None:
+            mine, rest = [], []
+            for l in best["lines"]:
+                m = frx.match(l[1]) if (l[0] is not None and l[2]) else None
+                if m:
+                    w = parse_when(l[1][:20], ref)                  # the journal's time (host time); the line's own stamp is the container's clock (UTC)
+                    text = l[1][m.end():]
+                    if w is not None:
+                        text = re.sub(r"^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", w.strftime("%Y-%m-%dT%H:%M:%S"), text, 1)
+                    mine.append([l[0], text, l[2], l[3]])
+                else:
+                    rest.append(l)
+            main = dict(best, lines=mine, n=bn)
+            best["lines"], best["n"] = rest, sum(1 for l in rest if l[0] is not None and l[2])
+            groups = [g for g in groups if g["n"]]
+            out["journal"] = True
     out["others"] = [{"file": g["file"], "n": g["n"]} for g in groups if g is not main]
     out["more"] = [request_lines(t, ctx, g) for g in groups if g is not main]
     out["more"].sort(key=lambda m: m["first"] or "~")
@@ -6771,6 +10292,10 @@ _REQ_ETIME = re.compile(r"execution_time: (\d+) [μu]s")
 _UUID_ANY = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
+_J620_HEAD = re.compile(J620_PRE)
+_J620_TAGGED = re.compile(J620_PRE + r"[^\s\[:]+(?:\[[0-9]+\])?: ")
+
+
 def api_path(p):
     """An API path with its ids set aside, so calls to the same endpoint are one row: /pulp/api/v3/tasks/{id}/."""
     p, _, q = p.partition("?")
@@ -6786,6 +10311,7 @@ def request_lines(t, ctx, g):
     completed, failed and canceled; and the other distinct texts, in the order they first appear, each with how many
     lines have it, until when, and a link to its first line."""
     ref = ref_time(ctx)
+    jfile = bool(ctx.get("containerized")) and bool(re.search(r"(^|/)(messages|journalctl)[^/]*$", g.get("file") or ""))
     texts, order, n, first, last = {}, {"err": [], "other": []}, 0, None, None
     api, tasks, ttype, failed = {}, {}, {}, []
     for l in g.get("lines", []):
@@ -6793,7 +10319,10 @@ def request_lines(t, ctx, g):
             continue
         n += 1
         text = l[1]
-        w = parse_when(text[:100], ref)
+        if jfile:           # 6.20, a journal or syslog file: the journal's time (host time), never the container's clock (UTC) after it; a line cut at its start has none
+            w = parse_when(text[:20], ref) if _J620_HEAD.match(text) else None
+        else:
+            w = parse_when(text[:100], ref)
         if w:
             first = first or w
             last = w
@@ -6893,7 +10422,7 @@ def request_pulp_tasks(t, ctx, rid, cap=40):
                 pass
 
         def hm(v):
-            w = parse_when((v or "")[:19])
+            w = db_utc(v)
             return (w + shift).strftime("%Y-%m-%d %H:%M:%S") if w else ""
         a, b = hm(r.get("started_at")), hm(r.get("finished_at"))
         rows.append({"name": (r.get("name") or "").strip(), "state": (r.get("state") or "").strip(), "start": a, "end": b,
@@ -7250,7 +10779,9 @@ def tasks_full_static(t, ctx, tasks, limit=150, io_cap=6000, total=4 * 1024 * 10
 
 
 # ---- Potential issues: each check compares one value in the report with a fixed limit --------------------------------
-# A check ends one of four ways: FOUND (the limit is crossed; the value and the lines it came from are shown), CLEAR (the
+# A check ends one of six ways: FOUND (the limit is crossed; the value and the lines it came from are shown), WAIT (work is
+# queued and not moving, but nothing failed: shown apart from FOUND so it is not read as a failure), NOTE (a fact that can
+# be intentional, such as maintenance mode: worded as what it does, not as a fault), CLEAR (the
 # data is there and the limit is not crossed), CANNOT (the data it needs is not in the report, or cut: the file is named) or
 # NA (the check does not apply to this host's role, or to what is on it). Nothing here guesses at a cause.
 
@@ -7269,7 +10800,8 @@ _FS_DEV = re.compile(r"^/dev/(?!loop|sr\d|zram|fd\d)")
 
 
 def _issue(cid, title, state, value, detail=None, limit="", see="", src=None):
-    return {"id": cid, "title": title, "state": state, "value": value, "detail": list(detail or []), "limit": limit, "see": see, "src": [s for s in (src or []) if s]}
+    return {"id": cid, "title": title, "state": state, "value": mask_secrets(value) if isinstance(value, str) else value,
+            "detail": [mask_secrets(x) if isinstance(x, str) else x for x in (detail or [])], "limit": limit, "see": see, "src": [s for s in (src or []) if s]}
 
 
 def _ago_text(td):
@@ -7290,12 +10822,13 @@ def check_certs(t, ctx):
         return _issue("certs", title, "CANNOT", "none of the certificate files sosview reads is in this report", limit=limit, see="s04")
     if ref is None:
         return _issue("certs", title, "CANNOT", "the collection time is not in this report, so there is nothing to count from", limit=limit, see="s04")
-    rows, seen, bad = [], set(), []
+    rows, seen, bad, ncert = [], set(), [], 0
     for rel, label, certs in inv:
         good = [c for c in (certs or []) if "error" not in c]
         if rel == VENDOR_ROOT and len(good) >= BUNDLE_MIN:      # the vendor's bundle: one row, its earliest expiry
             ends = sorted(w for w in (cert_when(c.get("notAfter")) for c in good) if w)
             rows.append(("", ends[0] if ends else None, "%d certificates" % len(good), rel, "valid" if ends and ends[0] >= ref else "expired"))
+            ncert += len(good)
             if ends and ends[0] < ref:
                 bad.append((rel, "%d certificates" % len(good), "ended %s" % ends[0].strftime("%Y-%m-%d")))
             continue
@@ -7305,7 +10838,7 @@ def check_certs(t, ctx):
                 continue
             seen.add(fp)
             nb, na = cert_when(c.get("notBefore")), cert_when(c.get("notAfter"))
-            subj = dn_cn(c.get("subject"))[:30] + (" (CA)" if c.get("_ca") else "")
+            subj = dn_cn(c.get("subject"))[:64] + (" (CA)" if c.get("_ca") else "")       # a 36-character id is shown whole
             if na and na < ref:
                 st = "expired %s ago" % _ago_text(ref - na)
                 bad.append((rel, subj, "ended %s, %s before collection" % (na.strftime("%Y-%m-%d"), _ago_text(ref - na))))
@@ -7315,11 +10848,15 @@ def check_certs(t, ctx):
             else:
                 st = "valid"
             rows.append((nb.strftime("%Y-%m-%d") if nb else "", na, subj, rel, st))
+            ncert += 1
     w = max([len(r[2]) for r in rows] + [7])
-    detail = ["%-10s  %-10s  %6s  %-*s  %-48s %s" % ("STARTS", "EXPIRES", "DAYS", w, "SUBJECT", "FILE", "STATE")]
+    fw = max([len(r[3]) for r in rows] + [48]) if ctx.get("containerized") else 48      # 6.20: the sos_containers/ paths are longer than the column
+    detail = ["%-10s  %-10s  %6s  %-*s  %-*s %s" % ("STARTS", "EXPIRES", "DAYS", w, "SUBJECT", fw, "FILE", "STATE")]
     for nb, na, subj, rel, st in sorted(rows, key=lambda r: (r[4] == "valid", r[1] or datetime.datetime.max)):
-        detail.append(("%-10s  %-10s  %6s  %-*s  %-48s %s" % (nb, na.strftime("%Y-%m-%d") if na else "?", ((na - ref).days if na else ""), w, subj, rel, st)).rstrip())
+        detail.append(("%-10s  %-10s  %6s  %-*s  %-*s %s" % (nb, na.strftime("%Y-%m-%d") if na else "?", ((na - ref).days if na else ""), w, subj, fw, rel, st)).rstrip())
     detail.append("%s read · days counted from the collection time%s" % (plural(len(inv), "file"),
+                  " · Satellite 6.20: the Satellite's certificates here are the copies sos took out of the containers (sos_containers/); the web server's 443 "
+                  "certificate (etc/pki/httpd/certs) and var/lib/foremanctl/certs are only listed by sos" if ctx.get("containerized") else
                   " · sos does not collect etc/pki/katello, so the Satellite's 443 certificate is not among them" if ctx.get("role") == "satellite" and not any(r.startswith("etc/pki/katello/") for r, _, _ in inv) else ""))
     extra = [l for l in cert_facts(t, ctx, inv, ref) if l.startswith(("server certificates", "chain:"))] + sig_lines(inv)
     detail += extra
@@ -7328,20 +10865,28 @@ def check_certs(t, ctx):
         first = bad[0]
         value = ("%s: %s" % (first[0], first[2])) if len(bad) == 1 else "%d certificates: %s %s%s" % (len(bad), first[0], first[2], " · and %d more" % (len(bad) - 1))
         return _issue("certs", title, "FOUND", value, detail, limit, "s04", srcs)
-    soon = min((r[1] for r in rows if r[1]), default=None)
-    return _issue("certs", title, "CLEAR", "%s valid at collection%s" % (plural(len(rows), "certificate"), (" · the earliest ends %s" % soon.strftime("%Y-%m-%d")) if soon else ""),
-                  detail, limit, "s04", srcs)
+    first_end = min((r for r in rows if r[1]), key=lambda r: r[1], default=None)
+    files = [r for r, _, _ in inv]
+    return _issue("certs", title, "CLEAR", "%s valid at collection%s · read from %s: %s%s (each listed under this check, also in the text report's detail; "
+                  "section 04 shows only the Satellite ↔ Capsule ones)%s" % (
+        plural(ncert, "certificate") + ((" (%d rows: a bundle is one row)" % len(rows)) if ncert != len(rows) else ""),
+        (" · the earliest ends %s: %s (%s)" % (first_end[1].strftime("%Y-%m-%d"), first_end[2], first_end[3])) if first_end else "", plural(len(files), "file"),
+        ", ".join(f.rsplit("/", 1)[-1] for f in files[:4]), " and %d more" % (len(files) - 4) if len(files) > 4 else "",
+        " · the manifest's certificates are not in a sosreport (they live in Candlepin's database)" if ctx.get("role") == "satellite" else ""),
+        detail, limit, "s04", srcs)
 
 
 # -- services
 MAIN_SERVICES = {
+    # the second name of a row is the unit Satellite 6.20 (containers) runs for it: candlepin, pulp-api, pulp-content, pulp-worker@N, valkey
     "satellite": [("foreman", ["foreman.service"]), ("httpd", ["httpd.service"]), ("postgresql", ["postgresql.service", "rh-postgresql12-postgresql.service"]),
-                  ("tomcat (Candlepin)", ["tomcat.service"]), ("pulpcore-api", ["pulpcore-api.service"]), ("pulpcore-content", ["pulpcore-content.service"]),
-                  ("pulpcore-worker", ["pulpcore-worker@"]), ("dynflow-sidekiq", ["dynflow-sidekiq@"]), ("foreman-proxy", ["foreman-proxy.service"]),
-                  ("redis", ["redis.service"]), ("puppetserver", ["puppetserver.service"])],
+                  ("tomcat (Candlepin)", ["tomcat.service", "candlepin.service"]), ("pulpcore-api", ["pulpcore-api.service", "pulp-api.service"]),
+                  ("pulpcore-content", ["pulpcore-content.service", "pulp-content.service"]),
+                  ("pulpcore-worker", ["pulpcore-worker@", "pulp-worker@"]), ("dynflow-sidekiq", ["dynflow-sidekiq@"]), ("foreman-proxy", ["foreman-proxy.service"]),
+                  ("redis", ["redis.service", "valkey.service"]), ("puppetserver", ["puppetserver.service"])],
     "capsule": [("foreman-proxy", ["foreman-proxy.service"]), ("httpd", ["httpd.service"]), ("postgresql", ["postgresql.service", "rh-postgresql12-postgresql.service"]),
-                ("pulpcore-api", ["pulpcore-api.service"]), ("pulpcore-content", ["pulpcore-content.service"]), ("pulpcore-worker", ["pulpcore-worker@"]),
-                ("redis", ["redis.service"]), ("puppetserver", ["puppetserver.service"])],
+                ("pulpcore-api", ["pulpcore-api.service", "pulp-api.service"]), ("pulpcore-content", ["pulpcore-content.service", "pulp-content.service"]),
+                ("pulpcore-worker", ["pulpcore-worker@", "pulp-worker@"]), ("redis", ["redis.service", "valkey.service"]), ("puppetserver", ["puppetserver.service"])],
 }
 MAINT_STATUS = ["sos_commands/foreman/foreman-maintain_service_status", "sos_commands/foreman_installer/foreman-maintain_service_status",
                 "sos_commands/foreman/satellite-maintain_service_status"]
@@ -7398,7 +10943,8 @@ def _show_int(d, key):
 
 def show_cells(show, units):
     """(restarts, 'memory now / peak', 'soft / hard' open files) for a service's units, from systemctl show; '-' where
-    systemd gives no figure. Several instances: restarts and memory now are summed, the peak is the largest one's."""
+    systemd gives no figure. Several instances: restarts, memory now and the peaks are summed (each instance's own highest:
+    the sum is what they could hold together, and is never under "now"). Amounts in KiB / MiB / GiB."""
     ds = [show[u] for u in units if u in show]
     if not ds:
         return "-", "-", "-"
@@ -7406,7 +10952,7 @@ def show_cells(show, units):
     now = [x for x in (_show_int(d, "MemoryCurrent") for d in ds) if x is not None]
     peak = [x for x in (_show_int(d, "MemoryPeak") for d in ds) if x is not None]
     soft, hard = _show_int(ds[0], "LimitNOFILESoft"), _show_int(ds[0], "LimitNOFILE")
-    mem = (human(sum(now)) if now else "-") + ((" / " + human(max(peak))) if peak else "")
+    mem = (human_i(sum(now)) if now else "-") + ((" / " + human_i(sum(peak))) if peak else "")
     return (str(sum(rs)) if rs else "-"), mem, ("%s / %s" % (soft, hard) if soft is not None and hard is not None else str(hard) if hard is not None else "-")
 
 
@@ -7461,6 +11007,8 @@ def main_services(t, ctx, role=None):
         upfor = ""
         if w and ref:
             upfor = ("down " if bad else "") + _ago_text(ref - w)
+        if ctx.get("containerized"):            # 6.20: the row is named as the unit is (candlepin, pulp-api, pulp-worker, valkey), not by its 6.19 name
+            name = re.sub(r"(@[^.]*)?\.service$", "", info[0][0])
         rows.append((name + ("" if len(info) == 1 else " (%d)" % len(info)), state, w.strftime("%Y-%m-%d %H:%M") if w else "", upfor, bad,
                      [x[0] for x in info if x[3]], [x[0] for x in info]))
     return rows, [r for r in (srel, lrel, mrel, ufrel) if r]
@@ -7487,8 +11035,19 @@ def hammer_ping(t):
     text, rel = t.read(["sos_commands/foreman/hammer_ping"])
     if text is None:
         return None, None
-    out, cur = [], None
+    out, cur, hidden = [], None, False
+    rank = {"OK": 0, "": 0}
     for l in text.splitlines():
+        # hammer lists failed services it does not detail at the top: "2 more service(s) failed, but not shown:" then the names
+        if re.match(r"^\s*\d+ more service\(s\) failed, but not shown:", l):
+            hidden = True
+            continue
+        if hidden:
+            hidden = False
+            for name in [x.strip() for x in l.split(",") if x.strip()]:
+                if re.match(r"^[\w-]+$", name):
+                    out.append([name, "FAIL", "failed; hammer did not show its details"])
+            continue
         m = re.match(r"^([\w-]+):\s*$", l)
         if m:
             cur = [m.group(1), "", ""]
@@ -7496,10 +11055,13 @@ def hammer_ping(t):
             continue
         if cur is None:
             continue
-        s = re.match(r"^\s+Status:\s*(.*)$", l)
-        r = re.match(r"^\s+(?:Server Response|message):\s*(.*)$", l)
+        # a service with several servers (cache) lists each: "    servers:" then "     1) Status: ok"; the worst one counts
+        s = re.match(r"^\s+(?:\d+\)\s*)?Status:\s*(.*)$", l)
+        r = re.match(r"^\s+(?:\d+\)\s*)?(?:Server Response|message):\s*(.*)$", l)
         if s:
-            cur[1] = s.group(1).strip()
+            st = s.group(1).strip()
+            if not cur[1] or rank.get(cur[1].upper(), 1) < rank.get(st.upper(), 1):
+                cur[1] = st
         elif r and not cur[2]:
             cur[2] = r.group(1).strip()
     return [tuple(x) for x in out if x[1]], rel
@@ -7581,30 +11143,45 @@ def check_filesystems(t, ctx):
 
 
 def check_rootfree(t, ctx):
-    title = "less than %d GB free on /" % ROOT_FREE_GB
-    limit = "the file system that holds / has less than %d GB available (the installer and upgrades need it)" % ROOT_FREE_GB
+    c620 = bool(ctx.get("containerized"))
+    # Satellite 6.20 has no installer that unpacks onto /: what needs room is where podman keeps the images and volumes
+    where = "/var/lib/containers" if c620 else "/"
+    title = ("less than %d GiB free where the containers are stored (%s)" % (ROOT_FREE_GB, where)) if c620 else "less than %d GiB free on /" % ROOT_FREE_GB
+    limit = ("the file system that holds %s has less than %d GiB available (podman pulls the images of an update there, and the Satellite's volumes are on it)" % (where, ROOT_FREE_GB) if c620 else
+             "the file system that holds / has less than %d GiB available (the installer and upgrades need it)" % ROOT_FREE_GB)
     if ctx.get("role") not in ("satellite", "capsule"):
         return _issue("rootfree", title, "NA", "applies to a Satellite or Capsule")
     text, rel = t.read(DF)
     if text is None:
         return _issue("rootfree", title, "CANNOT", "the output of df is not in this report", limit=limit, see="filesystems (df")
     head = (text.splitlines() or [""])[0]
-    row = next((l for l in text.splitlines()[1:] if re.search(r"\s\d+%\s+/\s*$", l) and not l.startswith("rootfs")), None)
-    m = re.search(r"(\S+)\s+\d+%\s+/\s*$", row or "")
+    mp = "/"
+    if c620:                                # the mount point that holds the folder: the longest one that is a parent of it
+        mps = [m.group(1) for m in (re.search(r"\s\d+%\s+(/\S*)\s*$", l) for l in text.splitlines()[1:] if not l.startswith("rootfs")) if m]
+        mp = max([x for x in mps if where == x or where.startswith(x.rstrip("/") + "/")] or ["/"], key=len)
+    row = next((l for l in text.splitlines()[1:] if re.search(r"\s\d+%%\s+%s\s*$" % re.escape(mp), l) and not l.startswith("rootfs")), None)
+    m = re.search(r"(\S+)\s+\d+%%\s+%s\s*$" % re.escape(mp), row or "")
     av = re.match(r"^([\d.]+)([KMGTP]?)i?$", m.group(1)) if m else None
     if not av or ("1K-blocks" in head or "1024-blocks" in head) and av.group(2):
-        return _issue("rootfree", title, "CANNOT", "%s has no line for / with its available space" % rel, [head] + ([row] if row else []), limit, "filesystems (df", [rel])
+        return _issue("rootfree", title, "CANNOT", "%s has no line for %s with its available space" % (rel, mp), [head] + ([row] if row else []), limit, "filesystems (df", [rel])
     # df prints 1K blocks, or with -h a size with its unit
     free = float(av.group(1)) * {"": 1.0 if "1K-blocks" in head or "1024-blocks" in head else 1 / 1024.0, "K": 1.0, "M": 1024.0, "G": 1048576.0, "T": 1073741824.0,
                                  "P": 1099511627776.0}[av.group(2)] / 1048576.0
-    val = "%.1f GB available on /" % free
-    return _issue("rootfree", title, "FOUND" if free < ROOT_FREE_GB else "CLEAR", val, [head, row.rstrip()], limit, "filesystems (df", [rel])
+    val = "%.1f GiB available on %s" % (free, mp) + (" (it holds %s)" % where if c620 and mp != where else "")
+    ev = [head, row.rstrip()]
+    f = row.split()
+    if ("1K-blocks" in head or "1024-blocks" in head) and len(f) >= 5 and all(x.isdigit() for x in f[-5:-2]):    # the same in GB
+        ev.append("= in GiB (df's 1K blocks / 1,048,576): size %.1f · used %.1f · available %.1f" % tuple(int(x) / 1048576.0 for x in f[-5:-2]))
+    return _issue("rootfree", title, "FOUND" if free < ROOT_FREE_GB else "CLEAR", val, ev, limit, "filesystems (df", [rel])
 
 
 def check_noexec(t, ctx):
-    sat = ctx.get("role") in ("satellite", "capsule")
+    # Satellite 6.20 has neither the Puppet server nor the installer on the host: what is left is /var/tmp, as on any host
+    sat = ctx.get("role") in ("satellite", "capsule") and not ctx.get("containerized")
     title = "/tmp or /var/tmp mounted noexec" if sat else "/var/tmp mounted noexec"
     limit = ("/tmp or /var/tmp is mounted with noexec: the Puppet server and the installer run files from /tmp, remote execution runs its scripts from /var/tmp" if sat else
+             "/var/tmp is mounted with noexec: remote execution runs its scripts from /var/tmp on every host it manages, this one too when it is its own client "
+             "(Satellite 6.20: nothing of the Satellite runs files from /tmp on the host, so /tmp is not counted)" if ctx.get("containerized") else
              "/var/tmp is mounted with noexec: remote execution from a Satellite runs its scripts from /var/tmp")
     mt, mrel = t.read(MOUNT)
     if mt is None:
@@ -7616,7 +11193,9 @@ def check_noexec(t, ctx):
             rows[m.group(2)] = (m.group(4).split(","), l.strip())           # a later mount on the same place is the one in force
     # /var/tmp without a mount of its own is on /var (or /); /tmp on /
     bad = [(mp, l) for mp, (opts, l) in rows.items() if "noexec" in opts and (mp != "/var" or "/var/tmp" not in rows) and (sat or mp != "/tmp")]
-    detail = [l for _, (o, l) in sorted(rows.items())] or ["no separate mount for /tmp, /var/tmp or /var: they are on /"]
+    counted_ = set(mp for mp, _ in bad)
+    detail = [("%-28s %s" % ("noexec, counted:" if mp in counted_ else "noexec, not counted here:" if "noexec" in o else "not noexec:", l)) for mp, (o, l) in sorted(rows.items())] \
+        or ["no separate mount for /tmp, /var/tmp or /var: they are on /"]
     if bad:
         return _issue("noexec", title, "FOUND", " · ".join("%s is noexec%s" % (mp, " (it holds /var/tmp)" if mp == "/var" else "") for mp, _ in sorted(bad)), detail, limit, "", [mrel])
     return _issue("noexec", title, "CLEAR", "neither is mounted noexec" if sat else "not mounted noexec", detail, limit, "", [mrel])
@@ -7663,29 +11242,43 @@ def check_clock(t, ctx):
 def check_oom(t, ctx):
     title = "out-of-memory kills in the last %d days" % OOM_DAYS
     limit = "the kernel killed a process for lack of memory in the %d days before collection" % OOM_DAYS
-    text, rel = t.read(LOGS, tail=True, limit=LOG_READ)
-    if text is None:
+    src = oom_source(t, ctx)
+    if src is None:
         return _issue("oom", title, "CANNOT", "neither var/log/messages nor the journal is in this report", limit=limit, see="out-of-memory kills")
+    hits, srcs, cov, which, other = src
+    oi = oom_info(t, ctx)
     ref = ref_time(ctx)
-    hits = [l for l in text.split("\n") if "Out of memory" in l or "oom-kill:" in l or "Killed process" in l]
-    kills = [l for l in hits if re.search(r"Out of memory: Killed process|Killed process \d+ \(", l)]
-    if ref is None:
-        return _issue("oom", title, "CANNOT", "the collection time is not in this report", limit=limit, see="out-of-memory kills", src=[rel])
+    kills = [l for l in hits if _KILL.search(l)]
     cut = ref - datetime.timedelta(days=OOM_DAYS)
     recent = []
     for l in kills:
-        w = parse_when(l[:40], ref)
+        w = parse_when(unprefix(l)[:40], ref)
         if w is not None and w >= cut:
             recent.append(l.rstrip())
+    # the kernel's own buffer holds the boot from its start: a kill it shows from before the log's first line is counted too
+    dm = oi["dmesg"]
+    first_log = oi["reads"][0]["start"] if oi["reads"] else None
+    for w, l in (dm["kills"] if dm else []):
+        if w is not None and w >= cut and (first_log is None or w < first_log):
+            recent.insert(0, "%s: %s  %s" % (dm["rel"], w.strftime("%b %d %H:%M:%S"), l))
     names = {}
     for l in recent:
         m = re.search(r"Killed process \d+ \(([^)]+)\)", l)
         if m:
             names[m.group(1)] = names.get(m.group(1), 0) + 1
+    # what the kernel's lines in the report cover: a log that starts after the 7 days cannot show the kills before it
+    start = oi["start"]
+    short = start is not None and start > cut + datetime.timedelta(hours=1)
+    held = ("the %s the kernel's lines in this report cover (since %s)" % (_ago_text(ref - start), start.strftime("%b %d %H:%M"))) if short else "the last %d days" % OOM_DAYS
+    if start is None:
+        held = "the lines read (their times could not be read, so the period is not known)"
+    all_srcs = oi["srcs"] or srcs
     if recent:
-        return _issue("oom", title, "FOUND", "%s: %s" % (plural(len(recent), "kill"), ", ".join("%s ×%d" % kv for kv in sorted(names.items(), key=lambda kv: -kv[1])[:5])),
-                      recent[::-1][:15], limit, "out-of-memory kills", [rel])
-    return _issue("oom", title, "CLEAR", "none in %s%s" % (rel, (" · %d older" % len(kills)) if kills else ""), [], limit, "out-of-memory kills", [rel])
+        return _issue("oom", title, "FOUND", "%s: %s · %s%s" % (plural(len(recent), "kill"), ", ".join("%s ×%d" % kv for kv in sorted(names.items(), key=lambda kv: -kv[1])[:5]), oi["text"],
+                                                               (" · the kernel's lines here cover only %s of the %d days" % (_ago_text(ref - start), OOM_DAYS)) if short else ""),
+                      recent[::-1][:15], limit, "out-of-memory kills", all_srcs)
+    return _issue("oom", title, "CLEAR", "none in %s%s · read: %s%s" % (held, (", not the %d days of the limit: nothing here shows the days before" % OOM_DAYS) if short else "", oi["text"],
+                                                                       (" · %s before that" % plural(len(kills), "kill")) if kills else ""), [], limit, "out-of-memory kills", all_srcs)
 
 
 # -- tasks
@@ -7694,9 +11287,21 @@ def _task_table(t, cid, title, limit):
     rows, kind, rel, hdr = task_rows(t)
     if rows is None:
         return _issue(cid, title, "CANNOT", "%s is not in this report" % TASKS[0], limit=limit, see="tasks at a glance"), None, None
+    if kind == "error":
+        first = ((t.read([rel], limit=4096)[0] or "").strip().splitlines() or [""])[0][:160]
+        return _issue(cid, title, "CANNOT", "%s holds an error message instead of the tasks: the database query failed when sos ran%s%s" % (rel, (": " + first) if first else "", pg_damage_hint(first)),
+                      limit=limit, see="tasks at a glance", src=[rel]), None, None
     if kind not in ("csv", "pipe") or "state" not in hdr or "started_at" not in hdr:
         return _issue(cid, title, "CANNOT", "%s could not be read as a table" % rel, limit=limit, see="tasks at a glance", src=[rel]), None, None
     return rows, rel, None
+
+
+def _table_start(rows, t=None, rel=None):
+    """' · the table starts <first started_at> UTC: older tasks are not in it' — so a clear result says what it covered."""
+    first = min([w for w in (db_utc(r.get("started_at")) for r in rows or []) if w] or [None], key=lambda w: w)
+    if first is None:
+        return ""
+    return " · the table starts %s UTC%s: older tasks are not in it" % (first.strftime("%Y-%m-%d %H:%M"), " (sos kept only its end)" if t is not None and rel and t.tailed(rel) else "")
 
 
 def _utc_ref(ctx):
@@ -7721,7 +11326,7 @@ def check_stuck(t, ctx):
     st = []
     for r in rows:
         if (r.get("state") or "") in ("pending", "planning"):
-            w = parse_when((r.get("started_at") or "")[:19].replace("T", " "))
+            w = db_utc(r.get("started_at"))
             if w is None or w < cut:
                 st.append((w, r))
     st.sort(key=lambda x: x[0] or datetime.datetime.min)
@@ -7732,7 +11337,54 @@ def check_stuck(t, ctx):
     if st:
         n = dict((k, sum(1 for _, r in st if r.get("state") == k)) for k in ("pending", "planning"))
         return _issue("stuck", title, "FOUND", " · ".join("%s %s" % (fmt_n(v), k) for k, v in n.items() if v), detail, limit, "tasks at a glance", [rel])
-    return _issue("stuck", title, "CLEAR", "none among the %s tasks in the table" % fmt_n(len(rows)), [], limit, "tasks at a glance", [rel])
+    # planned tasks (and stopped ones with result pending) are another state: check_queued shows them as WAITING
+    q = sum(1 for r in rows if (r.get("state") or "") == "planned" or ((r.get("state") or "") == "stopped" and (r.get("result") or "") == "pending"))
+    also = (" · %s in state planned or stopped/pending are not counted here: see 'tasks queued, not failed'" % fmt_n(q)) if q else ""
+    return _issue("stuck", title, "CLEAR", "none in state pending or planning among the %s tasks in the table%s%s" % (fmt_n(len(rows)), also, _table_start(rows, t, rel)),
+                  [], limit, "tasks at a glance", [rel])
+
+
+def check_queued(t, ctx):
+    """Tasks that wait and do not move, without having failed: state planned (planned, never started: waiting for the
+    executor or a lock), or stopped with result pending (ended without running). Shown as WAITING, not FOUND."""
+    title = "tasks queued, not failed"
+    limit = "a task is planned, or stopped with result pending, more than %d hour after it started (or has no start time)" % STUCK_HOURS
+    if ctx.get("role") != "satellite":
+        return _issue("queued", title, "NA", "applies to a Satellite")
+    rows, rel, _ = _task_table(t, "queued", title, limit)
+    if rel is None:
+        return rows
+    if "result" not in (rows[0] if rows else {}) and rows:
+        return _issue("queued", title, "CANNOT", "%s has no result column" % rel, limit=limit, see="tasks at a glance", src=[rel])
+    ref = _utc_ref(ctx)
+    if ref is None:
+        return _issue("queued", title, "CANNOT", "the collection time is not in this report", limit=limit, see="tasks at a glance", src=[rel])
+    cut = ref - datetime.timedelta(hours=STUCK_HOURS)
+    q = []
+    for r in rows:
+        stt, res = (r.get("state") or "").strip(), (r.get("result") or "").strip()
+        if stt == "planned" or (stt == "stopped" and res == "pending"):
+            w = db_utc(r.get("started_at"))
+            if w is None or w < cut:
+                q.append((w, r))
+    q.sort(key=lambda x: x[0] or datetime.datetime.min)
+    detail = ["%-17s  %-16s %-38s %s" % ("STARTED (UTC)", "STATE/RESULT", "ID", "LABEL")] + [
+        "%-17s  %-16s %-38s %s" % (w.strftime("%Y-%m-%d %H:%M") if w else "(none)", "%s/%s" % (r.get("state"), r.get("result")), r.get("id", "")[:38], (r.get("label") or "")[:60])
+        for w, r in q[:10]]
+    if len(q) > 10:
+        detail.append("… %d more · the Tasks tab lists them all" % (len(q) - 10))
+    if q:
+        planned = [x for x in q if (x[1].get("state") or "").strip() == "planned"]
+        stopped = [x for x in q if (x[1].get("state") or "").strip() == "stopped"]
+        old = next((w for w, _ in q if w), None)
+        bits = []
+        if planned:
+            bits.append("%s planned, waiting to run" % fmt_n(len(planned)))
+        if stopped:
+            bits.append("%s stopped without running (result pending)" % fmt_n(len(stopped)))
+        return _issue("queued", title, "WAIT", " · ".join(bits) + (" · the oldest since %s UTC, %s before collection" % (old.strftime("%Y-%m-%d %H:%M"), _ago_text(ref - old)) if old else ""),
+                      detail, limit, "tasks at a glance", [rel])
+    return _issue("queued", title, "CLEAR", "none among the %s tasks in the table%s" % (fmt_n(len(rows)), _table_start(rows, t, rel)), [], limit, "tasks at a glance", [rel])
 
 
 def check_pulpwait(t, ctx):
@@ -7754,14 +11406,14 @@ def check_pulpwait(t, ctx):
         stt = (r.get("state") or "").strip()
         run += stt == "running"
         if stt == "waiting":
-            w = parse_when((r.get("pulp_created") or "").strip()[:19].replace("T", " "))
+            w = db_utc(r.get("pulp_created"))
             if w is not None and w < cut:
                 wait.append((w, r))
     wait.sort(key=lambda x: x[0])
     detail = ["%-17s  %-38s %s" % ("CREATED (UTC)", "PULP TASK", "NAME")] + ["%-17s  %-38s %s" % (w.strftime("%Y-%m-%d %H:%M"), (r.get("pulp_id") or "").strip()[:38],
                                                                                          (r.get("name") or "").strip()[:60]) for w, r in wait[:10]]
     if wait:
-        return _issue("pulpwait", title, "FOUND", "%s waiting · the oldest since %s, %s before collection · %s running" % (
+        return _issue("pulpwait", title, "FOUND", "%s waiting · the oldest since %s UTC, %s before collection · %s running" % (
             fmt_n(len(wait)), wait[0][0].strftime("%Y-%m-%d %H:%M"), _ago_text(ref - wait[0][0]), fmt_n(run)), detail, limit, "failed Pulp tasks", [rel])
     return _issue("pulpwait", title, "CLEAR", "none · %s running at collection" % fmt_n(run), [], limit, "failed Pulp tasks", [rel])
 
@@ -7776,7 +11428,7 @@ def check_paused(t, ctx):
         return _issue("paused", title, "CANNOT", "%s is not in this report" % TASKS[0], limit=limit, see="tasks at a glance")
     if kind == "error":
         first = ((t.read([rel], limit=4096)[0] or "").strip().splitlines() or [""])[0][:160]
-        return _issue("paused", title, "CANNOT", "%s holds an error message instead of the tasks: the database query failed when sos ran%s" % (rel, (": " + first) if first else ""),
+        return _issue("paused", title, "CANNOT", "%s holds an error message instead of the tasks: the database query failed when sos ran%s%s" % (rel, (": " + first) if first else "", pg_damage_hint(first)),
                       limit=limit, see="tasks at a glance", src=[rel])
     if kind not in ("csv", "pipe") or "state" not in hdr or "started_at" not in hdr:
         return _issue("paused", title, "CANNOT", "%s could not be read as a table" % rel, limit=limit, see="tasks at a glance", src=[rel])
@@ -7790,7 +11442,7 @@ def check_paused(t, ctx):
     for r in rows:
         if (r.get("state") or "") != "paused":
             continue
-        w = parse_when((r.get("started_at") or "")[:19].replace("T", " "))
+        w = db_utc(r.get("started_at"))
         if w:
             paused.append((w, r))
     paused.sort(key=lambda x: x[0])
@@ -7805,7 +11457,7 @@ def check_paused(t, ctx):
     if t.tailed(rel):
         return _issue("paused", title, "CANNOT", "sos kept only the end of %s, so older tasks may be missing from it" % rel, detail, limit, "tasks at a glance", [rel])
     # sos exports the tasks of a time window (a month by default): say so when the table starts inside the limit
-    first = min([w for w in (parse_when((r.get("started_at") or "")[:19].replace("T", " ")) for r in rows) if w] or [None], key=lambda w: w) if rows else None
+    first = min([w for w in (db_utc(r.get("started_at")) for r in rows) if w] or [None], key=lambda w: w) if rows else None
     short = (" · the table starts %s, %s before collection: older tasks are not in it" % (first.strftime("%Y-%m-%d"), _ago_text(ref - first))) if first and first > cut else ""
     if not paused:
         return _issue("paused", title, "CLEAR", "no paused tasks" + short, [], limit, "tasks at a glance", [rel])
@@ -7823,9 +11475,19 @@ def check_installer(t, ctx):
              "--help, --noop, --list-scenarios, or only words the installer does not take, such as 'version'")
     if ctx.get("role") not in ("satellite", "capsule"):
         return _issue("installer", title, "NA", "applies to a Satellite or Capsule")
+    if ctx.get("containerized"):
+        return _issue("installer", title, "NA", "Satellite 6.20 (containerized) has no foreman-installer: foremanctl deploys it (see 'last deploy failed')")
     found = []
-    for cand in INSTALLER:                     # every installer log: a Capsule can hold a satellite.log with no run in it
-        text, rel = t.read([cand], tail=True, limit=LOG_READ)
+    files = installer_files(t, ctx)            # every installer log and its dated copies: a run is one log, older runs sit in the copies
+    for cand in files:
+        if COMPRESSED.search(cand):
+            try:
+                with open_log(os.path.join(t.root, cand)) as fh:
+                    text, rel = fh.read(LOG_READ).decode("utf-8", "replace"), cand
+            except Exception:
+                continue
+        else:
+            text, rel = t.read([cand], tail=True, limit=LOG_READ)
         if text is not None:
             found.append(_installer_one(t, ctx, title, limit, rel, text))
     if not found:
@@ -7836,22 +11498,86 @@ def check_installer(t, ctx):
     else:              # none has a run: the log of this role says why
         own = "capsule.log" if ctx.get("role") == "capsule" else "satellite.log"
         pick = next((x for x in found if any(r.endswith(own) for r in x.get("src") or [])), found[0])
-    if len(found) > 1:
-        pick["value"] += " · from %s, the log of %d whose last run started last" % ((pick.get("src") or ["?"])[0].rsplit("/", 1)[-1], len(found)) if with_runs else ""
+    if len(found) > 1 and with_runs:
+        pick["value"] += " · the newest run that changes anything, in %s; read: %s" % ((pick.get("src") or ["?"])[0].rsplit("/", 1)[-1], installer_read_note(t, ctx))
+        later = sorted(set((w, a) for x in found for w, a in x["_looks"] if w and pick["_when"] and w > pick["_when"]))
+        if later:
+            pick["value"] += " · later: %s that change%s nothing (%s), last at %s" % (plural(len(later), "run"), "s" if len(later) == 1 else "",
+                                                                                 ", ".join(sorted(set(a or "no arguments" for _, a in later)))[:50], later[-1][0].strftime("%Y-%m-%d %H:%M"))
+        ref = ref_time(ctx)
+        bad = sorted([x for x in with_runs if x["state"] == "FOUND" and x["_when"] and x["_when"] >= ref - datetime.timedelta(days=30)], key=lambda x: x["_when"])
+        if bad and not (len(bad) == 1 and bad[0] is pick):
+            b0 = bad[0]
+            idle = sum(1 for x in bad if not x["_applied"])
+            pick["value"] += " · %s in the last 30 days failed%s, the first at %s (%s)" % (
+                plural(len(bad), "run"), (" (%d of them stopped before changing anything)" % idle) if idle else "",
+                b0["_when"].strftime("%Y-%m-%d %H:%M"), (b0.get("src") or ["?"])[0].rsplit("/", 1)[-1])
+            pick["src"] = list(pick.get("src") or []) + [r for r in (b0.get("src") or []) if r not in (pick.get("src") or [])]
+    if with_runs and pick.get("_when"):
+        pick["value"] += _installer_context(t, ctx, pick["_when"])
     for x in found:
-        x.pop("_real", None)
-        x.pop("_when", None)
+        for k in ("_real", "_when", "_looks", "_applied"):
+            x.pop(k, None)
     return pick
+
+
+_DNF_TS = re.compile(r"^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)")
+
+
+def _installer_context(t, ctx, when):
+    """What a clear or failed installer result does not say by itself: which satellite-maintain command started the run,
+    whether dnf changed packages before it, and whether an installer was still running when sos collected."""
+    out = []
+    try:
+        runs, _ = maint_runs(t, ctx)
+    except Exception:
+        runs = []
+    by = [r for r in runs if r["start"] and r["start"] <= when <= r["start"] + datetime.timedelta(hours=3) and (r.get("until") is None or r["until"] + datetime.timedelta(minutes=2) >= when)]   # 'until' is the run's last logged line
+    if by:
+        r = by[-1]
+        out.append("started by 'satellite-maintain %s' at %s" % (clean(r["args"], 50), r["start"].strftime("%H:%M")))
+        a, b = r["start"], when
+    else:
+        a, b = when - datetime.timedelta(minutes=30), when
+    chunks, _, _ = read_log_family(t, ["var/log/dnf.log"], ctx)
+    nothing, done = 0, []
+    for _, tx in chunks:
+        if "Nothing to do" not in tx and "Complete!" not in tx:
+            continue
+        cmd, idle = "", False
+        for l in tx.splitlines():
+            if "Command: " in l:                       # each dnf command starts with this line; 'Complete!' follows 'Nothing to do' too
+                cmd, idle = l.split("Command: ", 1)[1].strip(), False
+            elif "Nothing to do" in l or "Complete!" in l:
+                m = _DNF_TS.match(l)
+                w = parse_when("%s %s" % m.groups()) if m else None
+                if not (w and a <= w <= b):
+                    idle = idle or "Nothing to do" in l
+                    continue
+                if "Nothing to do" in l:
+                    nothing, idle = nothing + 1, True
+                elif not idle:
+                    done.append((w, cmd))
+    if nothing and not done:
+        out.append("dnf found nothing to do before it, so no package changed (dnf.log)")
+    elif done:
+        out.append("dnf changed packages before it: %s (dnf.log)" % ", ".join("'%s' at %s" % (clean(c, 50), w.strftime("%H:%M")) for w, c in done[-2:]))
+    rows, prel, _ = _ps_rows(t)
+    live = [c for c in rows or [] if re.search(r"(foreman|satellite|capsule)-installer\b", c[10])]
+    if live:
+        c = live[0]
+        out.append("an installer was still running at collection (%s: started %s, %s)" % (prel, c[8], clean(re.sub(r"^.*?/((?:foreman|satellite|capsule)-installer)", r"\1", c[10]), 60)))
+    return (" · " + " · ".join(out)) if out else ""
 
 
 def _installer_one(t, ctx, title, limit, rel, text):
     """The installer check on one installer log. The result carries _real (the log holds a run that changes something)
     and _when (when that last run started)."""
-    state = {"real": False, "when": None}
+    state = {"real": False, "when": None, "looks": [], "applied": True}
 
     def _one(*a, **k):
         r = _issue(*a, **k)
-        r["_real"], r["_when"] = state["real"], state["when"]
+        r["_real"], r["_when"], r["_looks"], r["_applied"] = state["real"], state["when"], state["looks"], state["applied"]
         return r
     lines = text.splitlines()
     starts = [i for i, l in enumerate(lines) if re.search(r"Running installer with (args|log based terminal output)", l)]
@@ -7873,6 +11599,9 @@ def _installer_one(t, ctx, title, limit, rel, text):
     skipped = [r for r in runs if installer_looks(r["args"])]
     real = [r for r in runs if not installer_looks(r["args"])]
     state["real"] = bool(real)
+    ref = ref_time(ctx)
+    # runs that change nothing (--noop, --help), with their start: a later one in another log is named by the check
+    state["looks"] = [(parse_when(lines[r["i"]][:60]) or parse_when(lines[r["i"]][:100], ref), " ".join(r["args"] or [])) for r in skipped]
     later = [r for r in skipped if real and r["i"] > real[-1]["i"]]
     skip_note = (" · %s after it changed nothing and %s left out: %s" % (plural(len(later), "run"), "is" if len(later) == 1 else "are", ", ".join(sorted(set(" ".join(r["args"]) for r in later)))[:50])
                  if later else "")
@@ -7895,6 +11624,9 @@ def _installer_one(t, ctx, title, limit, rel, text):
             code = 0
     when = parse_when(lines[i0][:60]) or parse_when(lines[i0][:100], ref_time(ctx))
     state["when"] = when
+    # a run that stopped before Puppet applied anything changed nothing: an exit code other than Puppet's 4/6 (a mistyped
+    # option, a failed pre-check) and no Puppet resource line
+    state["applied"] = code in (None, 0, 2, 4, 6) or any("/Stage[main]" in l for l in lines[i0:i1])
     detail = [lines[i0].rstrip()] + [l.rstrip() for l in lines[i0 + 1:i1] if re.search(r"^\[\s*ERROR|\[ERROR", l)][:3] + ([endl.rstrip()] if endl else [])
     started = when.strftime("%Y-%m-%d %H:%M") if when else "time not on the line"
     if endl is None:
@@ -7933,6 +11665,9 @@ def check_leapp(t, ctx):
     if titles:
         return _issue("leapp", title, "FOUND", "%s: %s%s" % (plural(len(titles), "inhibitor"), titles[0][:80], " · and %d more" % (len(titles) - 1) if len(titles) > 1 else ""),
                       detail, limit, "Leapp report", [rel])
+    bad, line = leapp_failed(t)
+    if bad:         # no inhibitor is not the same as a good run: the run itself can stop on an error
+        return _issue("leapp", title, "NOTE", "no inhibitor, but the Leapp run ended with an error: see the Leapp report", [line], limit, "Leapp report", [rel])
     return _issue("leapp", title, "CLEAR", "the Leapp report holds no inhibitor", [], limit, "Leapp report", [rel])
 
 
@@ -7945,11 +11680,24 @@ def _issue_rpms(t):
     return text, rel
 
 
+def whole_names(names, width):
+    """Names joined with ', ' up to about width characters, never cut inside a name: '…, b-1.el9 + 3 more'."""
+    out, n = [], 0
+    for x in names:
+        if out and n + len(x) + 2 > width:
+            return ", ".join(out) + " + %d more" % (len(names) - len(out))
+        out.append(x)
+        n += len(x) + 2
+    return ", ".join(out)
+
+
 def check_versions(t, ctx):
-    title = "Satellite packages from two releases"
+    title = "Satellite packages from two releases" if ctx.get("role") != "capsule" else "Capsule packages from two releases"
     limit = "packages of two Satellite releases (x.y) are installed together, as a half-finished upgrade leaves them"
     if ctx.get("role") not in ("satellite", "capsule"):
         return _issue("versions", title, "NA", "applies to a Satellite or Capsule")
+    if ctx.get("containerized"):
+        return _issue("versions", title, "NA", "Satellite 6.20 (containerized): Satellite is in container images, not in rpm packages")
     text, rel = _issue_rpms(t)
     if text is None:
         return _issue("versions", title, "CANNOT", "installed-rpms is not in this report", limit=limit, see="installed packages which contain satellite")
@@ -7968,7 +11716,7 @@ def check_versions(t, ctx):
         return _issue("versions", title, "FOUND", " and ".join("%s (%s)" % (v, ", ".join(sorted(p))[:60]) for v, p in sorted(found.items())), detail, limit,
                       "installed packages which contain satellite", [rel])
     v = list(found)[0]
-    return _issue("versions", title, "CLEAR", "%s: all from %s" % (", ".join(sorted(found[v]))[:90], v), detail, limit, "installed packages which contain satellite", [rel])
+    return _issue("versions", title, "CLEAR", "%s: all from %s" % (whole_names(sorted(found[v]), 90), v), detail, limit, "installed packages which contain satellite", [rel])
 
 
 def check_hotfix(t, ctx):
@@ -7976,6 +11724,8 @@ def check_hotfix(t, ctx):
     limit = "a package's release contains HOTFIX"
     if ctx.get("role") not in ("satellite", "capsule"):
         return _issue("hotfix", title, "NA", "applies to a Satellite or Capsule")
+    if ctx.get("containerized"):
+        return _issue("hotfix", title, "NA", "Satellite 6.20 (containerized): Satellite is in container images, not in rpm packages")
     text, rel = _issue_rpms(t)
     if text is None:
         return _issue("hotfix", title, "CANNOT", "installed-rpms is not in this report", limit=limit, see="installed packages")
@@ -7993,9 +11743,10 @@ def check_hostname(t, ctx):
     if ctx.get("role") not in ("satellite", "capsule"):
         return _issue("hostname", title, "NA", "applies to a Satellite or Capsule")
     host = (ctx.get("hostname") or "").strip()
-    rel = next((r for r in SERVER_CERT_FILES if read_certs(t, r)), None)
+    scf = SERVER_CERT_FILES + (SERVER_CERT_FILES_620 if ctx.get("containerized") else ())      # 6.20: the smart proxy's certificate, copied out of its container
+    rel = next((r for r in scf if read_certs(t, r)), None)
     if rel is None:
-        return _issue("hostname", title, "CANNOT", "neither %s is in this report" % " nor ".join(SERVER_CERT_FILES), limit=limit, see="s04")
+        return _issue("hostname", title, "CANNOT", "neither %s is in this report" % " nor ".join(scf[-2:] if ctx.get("containerized") else scf), limit=limit, see="s04")
     if not host or host in ("unknown", "?"):
         return _issue("hostname", title, "CANNOT", "the host's name is not in this report", limit=limit, see="s04", src=[rel])
     c = next((x for x in read_certs(t, rel) if "error" not in x), None)
@@ -8019,6 +11770,8 @@ def check_sizing(t, ctx):
             "extra-large 128 / 32, extra-extra-large 256 / 48; memory counts from %d%% of the figure)" % round(TUNING_SLACK * 100)
     if ctx.get("role") != "satellite":
         return _issue("sizing", title, "NA", "applies to a Satellite")
+    if ctx.get("containerized"):
+        return _issue("sizing", title, "NA", "Satellite 6.20 (containerized): there is no installer tuning profile to compare with (the sizes foremanctl set are in section 18)")
     sc, srel = t.read(SCENARIO)
     mi, mrel = t.read(["proc/meminfo"])
     ci, crel = t.read(["proc/cpuinfo"])
@@ -8051,6 +11804,8 @@ def check_tmout(t, ctx):
     if ctx.get("role") not in ("satellite", "capsule"):
         return _issue("tmout", title, "NA", "applies to a Satellite or Capsule")
     files = [r for pat in TMOUT_FILES for r in (t.glob(pat) if "*" in pat else ([pat] if t.exists(pat) else []))]
+    # etc/environment is read too (a TMOUT there counts), but it is not a shell profile: alone it cannot show "not set"
+    profiles = [r for r in files if r != "etc/environment"]
     if not files:
         return _issue("tmout", title, "CANNOT", "no shell profile (etc/profile, etc/profile.d, etc/bashrc) is in this report", limit=limit)
     hits = []
@@ -8062,7 +11817,12 @@ def check_tmout(t, ctx):
     if hits:
         return _issue("tmout", title, "FOUND", "TMOUT=%d in %s%s" % (hits[0][2], hits[0][0], " · and %d more" % (len(hits) - 1) if len(hits) > 1 else ""),
                       ["%s: %s" % (r, l) for r, l, _ in hits], limit, "", [h[0] for h in hits])
-    return _issue("tmout", title, "CLEAR", "not set in %s" % plural(len(files), "profile file"), [], limit, "", files[:6])
+    if not profiles:
+        return _issue("tmout", title, "CANNOT", "no shell profile is in this report (etc/profile, etc/profile.d/*.sh, etc/bashrc, root/.bashrc, root/.bash_profile: sos does not "
+                      "collect them) · read: %s (%s), which is not a shell profile and has no TMOUT" % (files[0], human(t.size(files[0]) or 0) if t.size(files[0]) else "0 bytes"),
+                      [], limit, "", files)
+    return _issue("tmout", title, "CLEAR", "not set in %s: %s%s" % (plural(len(files), "file"), ", ".join(files[:6]), " and %d more" % (len(files) - 6) if len(files) > 6 else ""),
+                  [], limit, "", files)
 
 
 def check_ipv6(t, ctx):
@@ -8085,6 +11845,8 @@ def check_users(t, ctx):
     role = ctx.get("role")
     if role not in ("satellite", "capsule"):
         return _issue("users", title, "NA", "applies to a Satellite or Capsule")
+    if ctx.get("containerized"):
+        return _issue("users", title, "NA", "Satellite 6.20 (containerized): the service users are inside the containers, not in the host's /etc/passwd")
     text, rel = t.read(["etc/passwd"])
     if text is None:
         return _issue("users", title, "CANNOT", "etc/passwd is not in this report", limit=limit)
@@ -8097,14 +11859,1045 @@ def check_users(t, ctx):
     return _issue("users", title, "CLEAR", "%s are local users" % ", ".join(want), detail, limit, "", [rel])
 
 
-ISSUE_CHECKS = (check_certs, check_services, check_filesystems, check_rootfree, check_noexec, check_clock, check_oom, check_paused, check_stuck, check_pulpwait,
-                check_installer, check_leapp, check_versions, check_hotfix, check_hostname, check_sizing, check_tmout, check_ipv6, check_users)
+# -- content for another RHEL major release (C1)
+REDHAT_REPO = "etc/yum.repos.d/redhat.repo"
+REPO_SERVER_VAL = "var/lib/rhsm/repo_server_val/redhat.repo"
+_REPO_ID_MAJOR = re.compile(r"(?:^|[-_])rhel-?(\d{1,2})(?=[-_]|$)")
+_REPO_URL_MAJOR = re.compile(r"/rhel(\d{1,2})/")
+
+
+def repo_sections(text):
+    """[(id, {key: value}, line number)] of a .repo file, in file order."""
+    out, cur = [], None
+    for n, l in enumerate((text or "").splitlines(), 1):
+        m = re.match(r"^\s*\[([^\]]+)\]\s*$", l)
+        if m:
+            cur = (m.group(1).strip(), {}, n)
+            out.append(cur)
+            continue
+        k, eq, v = l.partition("=")
+        if cur is not None and eq and not l.lstrip().startswith(("#", ";")):
+            cur[1][k.strip().lower()] = v.strip()
+    return out
+
+
+def repo_major(rid, opts):
+    """The RHEL major release a repository is for, from its id (rhel-8-for-..., ...-for-rhel-9-...) or its baseurl (/rhel8/); None when neither says."""
+    m = _REPO_ID_MAJOR.search(rid.lower())
+    if m:
+        return int(m.group(1))
+    m = _REPO_URL_MAJOR.search((opts.get("baseurl") or "").lower())
+    return int(m.group(1)) if m else None
+
+
+def _on(v):
+    return (v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def redhat_repo_untracked(t):
+    """redhat.repo section ids that subscription-manager's own copy does not hold (added by hand or by another program;
+    a refresh keeps them), or None when either file is missing."""
+    rtext, _ = t.read(["etc/yum.repos.d/redhat.repo"])
+    stext, _ = t.read([REPO_SERVER_VAL])
+    if rtext is None or stext is None:
+        return None
+    known = set(rid for rid, _, _ in repo_sections(stext))
+    return [rid for rid, _, _ in repo_sections(rtext) if rid not in known]
+
+
+def check_wrongmajor(t, ctx):
+    title = "content for another RHEL major release"
+    limit = ("an enabled repository in redhat.repo or an installed package is for another RHEL major release than the host's, "
+             "or redhat.repo holds sections subscription-manager did not write")
+    major = ctx.get("rhel_major")
+    if not major:
+        return _issue("wrongmajor", title, "CANNOT", "the host's RHEL release is not in this report (etc/redhat-release)", limit=limit, see="s02")
+    rtext, rrel = t.read([REDHAT_REPO])
+    idx = package_index(t, ctx)
+    if rtext is None and not idx:
+        return _issue("wrongmajor", title, "CANNOT", "neither %s nor the installed packages are in this report" % REDHAT_REPO, limit=limit, see="s02")
+    found, detail, srcs, clear, pkg_only = [], [], [], [], []
+    secs_ = repo_sections(rtext) if rtext is not None else []
+    if rtext is not None:
+        srcs.append(rrel)
+        on = [(rid, o, n) for rid, o, n in secs_ if _on(o.get("enabled"))]
+        bad = [(rid, o, n, repo_major(rid, o)) for rid, o, n in on]
+        bad = [x for x in bad if x[3] and x[3] != major]
+        if bad:
+            found.append("%s for %s: %s" % (plural(len(bad), "enabled repository", "enabled repositories"), ", ".join(sorted(set("RHEL %d" % x[3] for x in bad))),
+                                             ", ".join(x[0] for x in bad[:3]) + (" …" if len(bad) > 3 else "")))
+            detail.append("enabled repositories for another release (%s):" % rrel)
+            detail += ["  %s:%d  [%s]  RHEL %d%s" % (rrel, n, rid, mj, ("  " + o["baseurl"]) if o.get("baseurl") else "") for rid, o, n, mj in bad[:20]]
+        else:
+            clear.append("%s in redhat.repo, none for another release" % plural(len(on), "enabled repository", "enabled repositories"))
+    if idx:
+        wrong = []
+        for nvra, e in idx.items():
+            if e["name"].startswith("gpg-pubkey"):
+                continue
+            el = _PKG_EL.search(e["release"])
+            if el and int(el.group(1)) != major and int(el.group(1)) >= 5:
+                wrong.append((nvra, int(el.group(1)), e))
+        third = [x for x in wrong if x[2].get("vendor") and "Red Hat" not in x[2]["vendor"]]
+        if third:   # vendors (security agents, EPEL el7 builds) ship one build for several releases: not a fault
+            clear.append("%s from other vendors built for %s (not counted: vendors often ship one build for several releases): %s" % (
+                plural(len(third), "package"), ", ".join(sorted(set("el%d" % m for _, m, _ in third))),
+                ", ".join(x[2]["name"] for x in sorted(third)[:3]) + (" …" if len(third) > 3 else "")))
+            wrong = [x for x in wrong if x not in third]
+        if wrong:
+            wrong.sort()
+            rh = sum(1 for _, _, e in wrong if "Red Hat" in (e.get("vendor") or ""))
+            tags = sorted(set("el%d" % m for _, m, _ in wrong))
+            pkg_only.append("%s built for another release (%s)%s: %s" % (plural(len(wrong), "installed package"), ", ".join(tags), (", %d from Red Hat" % rh) if rh else "",
+                                                                     ", ".join(x[0] for x in wrong[:3]) + (" …" if len(wrong) > 3 else "")))
+            detail.append("installed packages built for another release than RHEL %d (installed-rpms):" % major)
+            detail += ["  %-60s %s%s" % (nvra, e.get("vendor") or "", ("  installed %s" % e["when"][:24]) if e.get("when") else "") for nvra, _, e in wrong[:25]]
+            if len(wrong) > 25:
+                detail.append("  … and %d more" % (len(wrong) - 25))
+            srcs.append("installed-rpms")
+        elif not third:
+            nkey = sum(1 for e in idx.values() if e["name"].startswith("gpg-pubkey"))
+            clear.append("%s%s, none built for another release" % (plural(len(idx) - nkey, "installed package"),
+                                                                   (" (the %s of installed-rpms are keys, not counted)" % plural(nkey, "gpg-pubkey entry", "gpg-pubkey entries")) if nkey else ""))
+    if rtext is not None:
+        stext, srel = t.read([REPO_SERVER_VAL])
+        if stext is None:
+            clear.append("subscription-manager's own copy (%s) is not in this report, so sections added to redhat.repo by hand cannot be told" % REPO_SERVER_VAL)
+        else:
+            srcs.append(srel)
+            known = set(rid for rid, _, _ in repo_sections(stext))
+            extra = [(rid, o, n) for rid, o, n in secs_ if rid not in known]
+            if extra:
+                found.append("%s in redhat.repo not written by subscription-manager; a refresh does not remove them, remove them by hand: %s" % (
+                    plural(len(extra), "section"), ", ".join(x[0] for x in extra[:3]) + (" …" if len(extra) > 3 else "")))
+                detail.append("redhat.repo sections that are not in subscription-manager's copy (%s):" % srel)
+                detail += ["  %s:%d  [%s]%s" % (rrel, n, rid, "  enabled" if _on(o.get("enabled")) else "") for rid, o, n in extra[:20]]
+            else:
+                clear.append("every redhat.repo section is in subscription-manager's copy")
+    if found:
+        return _issue("wrongmajor", title, "FOUND", "RHEL %d host: " % major + " · ".join(found + pkg_only), detail, limit, "s02", srcs)
+    if pkg_only:   # leftovers (often after a Leapp upgrade) with no repository for another release enabled: worth a look, not a fault
+        return _issue("wrongmajor", title, "NOTE", "RHEL %d host: " % major + " · ".join(pkg_only) + " · no repository for another release is enabled "
+                      "(leftovers, often after an upgrade; they get no updates)", detail, limit, "s02", srcs)
+    return _issue("wrongmajor", title, "CLEAR", "RHEL %d host: " % major + " · ".join(clear), [], limit, "s02", srcs)
+
+
+# -- damaged PostgreSQL data (C3)
+PG_DAMAGE = re.compile(r"unexpected zero page|invalid page in block|could not read block|index \"[^\"]+\" contains|right sibling|missing chunk number|could not access status of transaction")
+PG_LOG_DIRS = ["var/lib/pgsql/data/log/", "var/lib/pgsql/data/pg_log/", "var/opt/rh/rh-postgresql12/lib/pgsql/data/log/"]
+DB_DUMPS = ["sos_commands/foreman/*", "sos_commands/pulpcore/*", "sos_commands/candlepin/*"]
+
+
+def _damage_relation(l):
+    """What a damaged-data line names: the index, the relation file, the TOAST table, or 'transaction status (pg_xact)'."""
+    for rx, fmt in ((r'index "([^"]+)"', 'index "%s"'), (r'in file "([^"]+)"', 'file %s'), (r'\bof relation (\S+?)[,;:]?(?:\s|$)', 'relation %s'),
+                    (r'\bin (pg_toast_\d+)', '%s'), (r'relation "([^"]+)"', 'relation "%s"')):
+        m = re.search(rx, l)
+        if m:
+            return fmt % m.group(1)
+    if "could not access status of transaction" in l:
+        return "transaction status (pg_xact)"
+    return "(no relation in the line)"
+
+
+PG_DAMAGE_LIT = ("zero page", "invalid page", "could not read block", "\" contains ", "right sibling", "missing chunk", "could not access status")
+
+
+def _lines_with(text, rx, lits):
+    """Each line of text, in order, that holds one of the literal strings lits and that rx then finds something in.
+    The literals are found with str.find, which is many times faster than a regular expression over a big log."""
+    starts = set()
+    for lit in lits:
+        pos = text.find(lit)
+        while pos >= 0:
+            a = text.rfind("\n", 0, pos) + 1
+            starts.add(a)
+            b = text.find("\n", pos)
+            if b < 0:
+                break
+            pos = text.find(lit, b)
+    out = []
+    for a in sorted(starts):
+        b = text.find("\n", a)
+        l = text[a:] if b < 0 else text[a:b]
+        if rx.search(l):
+            out.append(l)
+    return out
+
+
+def damaged_pg(t, ctx):
+    """{relation: {n, first, last, kind, ex, files}} from the PostgreSQL logs (current and rotated) and sos's own table
+    dumps (a query that failed when sos ran), the log files read, and the dumps with damage. Cached on the tree."""
+    got = getattr(t, "_pgdamage", None)
+    if got is not None:
+        return got
+    logs = [f for d in PG_LOG_DIRS + (["var/lib/pgsql/data/userdata/log/"] if ctx.get("containerized") else []) for f in t.glob(d + "*") if not ARCHIVE.search(f)]
+    rel_ = {}
+    for r in logs:
+        if COMPRESSED.search(r):
+            try:
+                with open_log(os.path.join(t.root, r)) as fh:
+                    tx = fh.read(LOG_READ).decode("utf-8", "replace")
+            except Exception:
+                continue
+        else:
+            tx, _ = t.read([r], tail=True, limit=LOG_READ)
+        if not tx:
+            continue
+        for l in _lines_with(tx, PG_DAMAGE, PG_DAMAGE_LIT):
+            if "STATEMENT:" in l[:120]:
+                continue
+            k = _damage_relation(l)
+            mt = _ANY_TIME_S.search(l[:60])
+            w = parse_when("%s %s" % mt.groups()) if mt else None
+            e = rel_.setdefault(k, {"n": 0, "nlog": 0, "ndump": 0, "first": None, "last": None, "ex": l, "files": [], "kind": PG_DAMAGE.search(l).group(0)})
+            e["n"] += 1
+            e["nlog"] += 1
+            if w and (e["first"] is None or w < e["first"]):
+                e["first"] = w
+            if w and (e["last"] is None or w >= e["last"]):
+                e["last"], e["ex"] = w, l
+            if r not in e["files"]:
+                e["files"].append(r)
+    dumps = []
+    for g in DB_DUMPS:
+        for r in t.glob(g):
+            head, _ = t.read([r], limit=8192)
+            if head and PG_DAMAGE.search(head[:4096]) and PG_ERROR.search(head[:4096]):
+                l = _lines_with(head[:4096], PG_DAMAGE, PG_DAMAGE_LIT)[0]
+                k = _damage_relation(l)
+                e = rel_.setdefault(k, {"n": 0, "nlog": 0, "ndump": 0, "first": None, "last": None, "ex": l, "files": [], "kind": PG_DAMAGE.search(l).group(0)})
+                e["n"] += 1
+                e["ndump"] += 1
+                e["files"].append(r)
+                dumps.append(r)
+    t._pgdamage = (rel_, logs, dumps)
+    return t._pgdamage
+
+
+def _pg_app_first(t, ctx, names):
+    """The earliest line in Foreman's cron.log and production.log (rotated copies included) where the application hit a
+    damaged index: PG::IndexCorrupted, or one of these relations named with a damage message. (time, file, line) or None."""
+    best = None
+    for log in ("var/log/foreman/cron.log", "var/log/foreman/production.log"):
+        chunks, _, _ = read_log_family(t, [log], ctx)
+        for r, tx in chunks:
+            if "IndexCorrupted" not in tx and not any(n in tx for n in names):
+                continue
+            for l in _lines_with(tx, PG_APP_RX, ["IndexCorrupted"] + [n for n in names if len(n) > 8]):
+                if "IndexCorrupted" not in l and not PG_DAMAGE.search(l):
+                    continue
+                m = _ANY_TIME_S.search(l[:60]) or _ANY_TIME_S.search(l[:200])
+                w = parse_when("%s %s" % m.groups()) if m else None
+                if w and (best is None or w < best[0]):
+                    best = (w, r, l)
+    return best
+
+
+PG_APP_RX = re.compile(r"IndexCorrupted|contains unexpected zero page|invalid page in block|could not read block")
+
+
+def check_pgdamage(t, ctx):
+    title = "damaged PostgreSQL data"
+    limit = ("PostgreSQL reported a damaged page, index, TOAST chunk or transaction status (invalid page, unexpected zero page, could not read block, "
+             "missing chunk number, could not access status of transaction), in its logs or in a query sos ran")
+    rel_, logs, dumps = damaged_pg(t, ctx)
+    if not logs and not dumps:
+        if ctx.get("role") in ("satellite", "capsule"):
+            return _issue("pgdamage", title, "CANNOT", "no PostgreSQL log is in this report (%s)" % ", ".join(d.rstrip("/") for d in PG_LOG_DIRS[:2]), limit=limit, see="s12")
+        return _issue("pgdamage", title, "NA", "applies to a host with PostgreSQL logs")
+    ref = ref_time(ctx)
+    spans = []
+    for r in logs:
+        if COMPRESSED.search(r):
+            try:
+                with open_log(os.path.join(t.root, r)) as fh:
+                    tx = fh.read(64 * 1024).decode("utf-8", "replace")
+            except Exception:
+                tx = ""
+        else:
+            tx, _ = t.read([r], limit=64 * 1024)
+        a = _edge_times(tx or "", ref)[0]
+        if a:
+            spans.append(a)
+    if not rel_:
+        return _issue("pgdamage", title, "CLEAR", "no damaged-data error in %s%s" % (plural(len(logs), "PostgreSQL log file"),
+                      (" (the oldest starts %s)" % min(spans).strftime("%Y-%m-%d")) if spans else ""), [], limit, "s12", logs)
+    boot = ctx.get("boot_time")
+    order = sorted(rel_.items(), key=lambda kv: (kv[1]["first"] is None, kv[1]["first"] or datetime.datetime.max))
+    w = max(len(k) for k, _ in order[:20])
+    # log lines and sos outputs are counted apart: a query sos ran that failed on the same damage is one output, not a log line
+    detail = ["%-*s  %9s  %11s  %-16s  %-16s  %s" % (w, "RELATION", "LOG LINES", "SOS OUTPUTS", "FIRST SEEN", "LAST SEEN", "THE LAST BOOT" if boot else "")]
+    for k, e in order[:20]:
+        vs = ""
+        if boot and e["first"]:
+            # a page can be damaged long before anything reads it: the log shows when it was first seen, not when it began
+            vs = "first seen before it (%s)" % boot.strftime("%Y-%m-%d %H:%M") if e["first"] < boot else "first seen after it"
+        elif e["first"] is None:
+            vs = "seen in a query sos ran"
+        detail.append(("%-*s  %9s  %11s  %-16s  %-16s  %s" % (w, k, fmt_n(e["nlog"]), fmt_n(e["ndump"]), e["first"].strftime("%Y-%m-%d %H:%M") if e["first"] else "-",
+                                                         e["last"].strftime("%Y-%m-%d %H:%M") if e["last"] else "-", vs)).rstrip())
+    detail.append("last line of each:")
+    detail += ["  " + clean(e["ex"], 200) for _, e in order[:8]]
+    if boot is None:
+        detail.append("the boot time is not in this report: before or after the last boot cannot be told")
+    first = min([e["first"] for e in rel_.values() if e["first"]] or [None]) if any(e["first"] for e in rel_.values()) else None
+    srcs = sorted(set(r for e in rel_.values() for r in e["files"]))
+    kept = min(spans) if spans else None
+    if kept and first and first < kept:          # a log whose start could not be read
+        kept = None
+    app = _pg_app_first(t, ctx, set(rel_))
+    nlog, ndump = sum(e["nlog"] for e in rel_.values()), sum(e["ndump"] for e in rel_.values())
+    counts = " (%s in PostgreSQL logs%s)" % (fmt_n(nlog), (" + %s in sos command outputs" % fmt_n(ndump)) if ndump else "") if nlog else (" (in %s)" % plural(ndump, "sos command output") if ndump else "")
+    value = "%s: %s%s%s" % (plural(len(rel_), "damaged relation"), ", ".join(k for k, _ in order[:3]) + (" …" if len(order) > 3 else ""), counts,
+                          (" · first seen in the PostgreSQL logs kept%s: %s%s" % ((" (they start %s)" % kept.strftime("%Y-%m-%d")) if kept else "", first.strftime("%Y-%m-%d %H:%M"),
+                                                                                (", before the last boot" if first < boot else ", after the last boot") if boot else "")) if first else "")
+    if app and (first is None or app[0] < first):
+        value += " · the application logged it earlier: %s in %s" % (app[0].strftime("%Y-%m-%d %H:%M"), app[1].rsplit("/", 1)[-1])
+        detail.append("earliest in the application logs: %s: %s" % (app[1], clean(app[2], 200)))
+        srcs.append(app[1])
+    return _issue("pgdamage", title, "FOUND", value, detail, limit, "s12", srcs)
+
+
+def pg_damage_hint(text):
+    """' · the error is damaged PostgreSQL data: see damaged PostgreSQL data' when a failed query's message is one."""
+    return " · the database reported damaged data: see 'damaged PostgreSQL data'" if text and PG_DAMAGE.search(text) else ""
+
+
+# -- Capsule pointing at itself (C2)
+CAP_SETTINGS = "etc/foreman-proxy/settings.yml"
+CAP_ANSWERS = "etc/foreman-installer/scenarios.d/capsule-answers.yaml"
+
+
+def own_names(t, ctx):
+    """This host's names: the FQDN and the short name, lower case."""
+    names = set()
+    for cands in (["hostname"], ["sos_commands/host/hostname_-f"], ["sos_commands/host/hostname"], ["etc/hostname"]):
+        tx, _ = t.read(cands)
+        if tx and tx.strip():
+            names.add(tx.strip().splitlines()[0].strip().lower())
+    h = (ctx.get("hostname") or "").strip().lower()
+    if h and h != "unknown":
+        names.add(h)
+    return names
+
+
+def check_capsule_self(t, ctx):
+    title = "Capsule pointing at itself"
+    limit = ("the Satellite the Capsule names (settings.yml :foreman_url:, the installer's foreman_base_url, or the ProxyPass for /rhsm) is the Capsule itself: "
+             "its requests go round in a loop")
+    if ctx.get("role") != "capsule":
+        return _issue("capself", title, "NA", "applies to a Capsule")
+    names = own_names(t, ctx)
+    addrs = own_addresses(t)
+    if not names:
+        return _issue("capself", title, "CANNOT", "the host's name is not in this report", limit=limit)
+    shorts = set(n.split(".")[0] for n in names)
+    rows = []
+    tx, rel = t.read([CAP_SETTINGS] + (["sos_containers/foreman-proxy/" + CAP_SETTINGS] if ctx.get("containerized") else []))
+    for n, l in enumerate((tx or "").splitlines(), 1):
+        m = re.match(r"^\s*:foreman_url:\s*['\"]?https?://([^/:'\"\s]+)", l)
+        if m:
+            rows.append(("%s:%d" % (rel, n), ":foreman_url:", m.group(1)))
+    tx, rel = t.read([CAP_ANSWERS])
+    for n, l in enumerate((tx or "").splitlines(), 1):
+        m = re.match(r"^\s*foreman_base_url:\s*['\"]?https?://([^/:'\"\s]+)", l)
+        if m:
+            rows.append(("%s:%d" % (rel, n), "foreman_base_url", m.group(1)))
+    for r in t.glob("etc/httpd/conf.d/*"):
+        if not r.endswith(".conf"):
+            continue
+        tx, _ = t.read([r])
+        if not tx or "/rhsm" not in tx:
+            continue
+        for n, l in enumerate(tx.splitlines(), 1):
+            m = re.match(r"^\s*ProxyPass(?:Match)?\s+\^?/rhsm\S*\s+['\"]?https?://([^/:'\"\s]+)", l)
+            if m:
+                rows.append(("%s:%d" % (r, n), "ProxyPass /rhsm", m.group(1)))
+    if not rows:
+        return _issue("capself", title, "CANNOT", "no Satellite URL found: %s, %s and a ProxyPass for /rhsm are not in this report" % (CAP_SETTINGS, CAP_ANSWERS), limit=limit)
+
+    def me(h):
+        h = h.lower().strip("[]")
+        return h in names or h in addrs or ("." not in h and h in shorts) or (h.split(".")[0] in names)
+    me_ = [r for r in rows if me(r[2])]
+    detail = ["%-58s %-18s %s%s" % (f, k, h, "   = this host" if me(h) else "") for f, k, h in rows]
+    rs = ctx.get("_rhsm_self")
+    if rs and rs[0]:
+        detail.append("%s to /rhsm came from this host's own addresses (%s)" % (plural(rs[0], "request"), rs[1]))
+    ah = ctx.get("_ah_days") or {}
+    if ah:
+        detail.append("Apache worker limits reached on %s: %s" % (plural(len(ah), "day"), ", ".join(sorted(ah, reverse=True)[:5])))
+    srcs = sorted(set(f.rsplit(":", 1)[0] for f, _, _ in rows))
+    if me_:
+        keys = sorted(set(k for _, k, _ in me_))
+        return _issue("capself", title, "FOUND", "%s point%s at this host (%s): %s" % (" and ".join(keys), "" if len(keys) > 1 else "s", me_[0][2], ", ".join(f for f, _, _ in me_)),
+                      detail, limit, "Apache worker limits", srcs)
+    sat = sorted(set(h for _, _, h in rows))
+    return _issue("capself", title, "CLEAR", "the Capsule names %s (%s) · its own name is %s" % (", ".join(sat), ", ".join(sorted(set(k for _, k, _ in rows))), sorted(names, key=len)[-1]),
+                  detail, limit, "", srcs)
+
+
+# -- maintenance mode left on (C6)
+FW_RULESETS = ["sos_commands/firewall_tables/nft_-a_list_ruleset", "sos_commands/firewall_tables/nft_list_ruleset", "sos_commands/nftables/nft_-a_list_ruleset",
+               "sos_commands/firewall_tables/iptables-save", "sos_commands/networking/iptables-save", "sos_commands/firewall_tables/iptables_-vnxL",
+               "sos_commands/networking/iptables_-vnxL"]
+FM_LOG = "var/log/foreman-maintain/foreman-maintain.log"
+_MM_RUN = re.compile(r"(?:upgrade|update) run\b|maintenance-mode (?:start|stop)\b")      # the runs that turn maintenance mode on or off
+_MAINT_RUN = re.compile(r"maintain command with arguments.*(?:maintenance-mode|upgrade|update)|(?:enable|disable)_maintenance_mode|maintenance_mode tables|maintenance mode table")
+
+
+def check_maintmode(t, ctx):
+    title = "maintenance mode on"
+    limit = "the firewall holds satellite-maintain's FOREMAN_MAINTAIN table or chain: it rejects port 443 from every host but this one"
+    if ctx.get("role") not in ("satellite", "capsule"):
+        return _issue("maintmode", title, "NA", "applies to a Satellite or Capsule")
+    if ctx.get("containerized") and not t.listdir("var/log/foreman-maintain"):
+        return _issue("maintmode", title, "NA", "Satellite 6.20 (containerized): satellite-maintain is not on this host (no var/log/foreman-maintain/)")
+    read, hits = [], []
+    for c in FW_RULESETS:
+        tx, rel = t.read([c])
+        if tx is None:
+            continue
+        read.append(rel)
+        if "FOREMAN_MAINTAIN" not in tx:
+            continue
+        ls = tx.splitlines()
+        for i, l in enumerate(ls):
+            if "FOREMAN_MAINTAIN" in l:
+                hits.append("%s:%d  %s" % (rel, i + 1, l.strip()))
+                if l.lstrip().startswith("table "):           # nft: the table's rules follow, up to its closing brace
+                    for j in range(i + 1, min(len(ls), i + 14)):
+                        if ls[j].rstrip() == "}":
+                            break
+                        if ls[j].strip() not in ("", "}"):
+                            hits.append("%s:%d  %s" % (rel, j + 1, ls[j].strip()))
+    if not read:
+        return _issue("maintmode", title, "CANNOT", "no firewall ruleset is in this report (%s)" % FW_RULESETS[0], limit=limit)
+    if not hits:
+        return _issue("maintmode", title, "CLEAR", "no FOREMAN_MAINTAIN table or chain in %s" % ", ".join(read), [], limit, "", read)
+    detail = list(dict.fromkeys(hits))[:20]
+    chunks, _, cov = read_log_family(t, [FM_LOG], ctx)
+    runs = family_lines(chunks, lambda l: "aintenance" in l or "maintain command" in l) if chunks else []
+    runs = [l for l in runs if _MAINT_RUN.search(l)]
+    if runs:
+        detail.append("the last maintenance-mode or upgrade runs (%s):" % cov)
+        detail += ["  " + clean(l, 200) for l in runs[-4:]]
+    else:
+        detail.append("no maintenance-mode or upgrade run in %s" % (cov if chunks else "foreman-maintain.log (not in this report)"))
+    srcs = read + [r for r, _ in chunks[:1]]
+    # on while a run is going is expected (NOTE); on with no run in progress at collection means it was left on (FOUND)
+    prow, prel, _ = _ps_rows(t)
+    live = [c for c in prow or [] if re.search(r"\b(?:satellite|foreman)-maintain\b", c[10])]
+    on_at = None
+    for l in reversed(runs):
+        if re.search(r"enable_maintenance_mode|maintenance-mode\"?,? \"?start|(?:Add|Adding)\b.{0,30}maintenance_mode|maintenance mode table", l):
+            m = _FM_LINE.match(l.split(": ", 1)[-1] if not _FM_LINE.match(l) else l)
+            on_at = parse_when(m.group(2).replace("T", " ")) if m else None
+            break
+    mruns, _mcov = maint_runs(t, ctx)
+    last = mruns[-1] if mruns else None
+    if live:
+        return _issue("maintmode", title, "NOTE", "maintenance mode is on while satellite-maintain runs (%s: %s, started %s): the firewall blocks port 443 for other hosts" % (
+            prel, clean(re.sub(r"^.*?/((?:satellite|foreman)-maintain)", r"\1", live[0][10]), 60), live[0][8]), detail, limit, "", srcs + [prel])
+    if last is not None and prow is not None:
+        # E7: only 'upgrade run', 'update run' and 'maintenance-mode start/stop' turn it on or off (foreman_maintain:
+        # EnableMaintenanceMode before the migrations, DisableMaintenanceMode after them). Later runs such as
+        # 'packages lock', which the installer itself runs when it ends, do not change it, so they are not blamed.
+        mm = [r for r in mruns if _MM_RUN.match(r["args"].strip())]
+        r_ = mm[-1] if mm else last
+        when_ = r_["start"].strftime("%Y-%m-%d %H:%M")
+        a_ = r_["args"].strip()
+        if mm and a_.startswith("maintenance-mode start"):
+            how = "turned on by hand: 'satellite-maintain %s' at %s (it stays on until 'maintenance-mode stop')" % (clean(a_, 60), when_)
+        elif mm and a_.startswith("maintenance-mode stop"):
+            how = "the last 'satellite-maintain %s' at %s %s, and the table is still there" % (clean(a_, 60), when_, "failed" if r_["errors"] else "ran")
+        elif mm:
+            how = "the last run that turns it on and off, 'satellite-maintain %s' at %s, %s before the step that turns it off" % (
+                clean(a_, 60), when_, "failed" if r_["errors"] else "ended")
+        else:
+            how = "no run that turns it on or off is in the log; the last run, 'satellite-maintain %s' at %s, %s" % (clean(a_, 60), when_, "failed" if r_["errors"] else "ended")
+        later = [r for r in mruns if r["start"] > r_["start"]] if mm else []
+        val = "left on: no satellite-maintain run at collection (%s); %s%s%s · the firewall blocks port 443 for other hosts" % (
+            prel, how, (" · turned on at %s" % on_at.strftime("%Y-%m-%d %H:%M")) if on_at else "",
+            (" · later runs do not change it (last: 'satellite-maintain %s' at %s)" % (clean(later[-1]["args"], 40), later[-1]["start"].strftime("%Y-%m-%d %H:%M"))) if later else "")
+        return _issue("maintmode", title, "FOUND", val, detail, limit, "", srcs + [prel])
+    return _issue("maintmode", title, "NOTE", "maintenance mode is on: the firewall blocks port 443 for other hosts (expected only while satellite-maintain runs; %s)" % (
+        "the process list is not in this report" if prow is None else "no satellite-maintain run in its log"), detail, limit, "", srcs)
+
+
+# -- manifest missing and Red Hat repositories not synced (C7)
+MANIFEST_MSGS = ("A manifest is not available for org", "Manifest not imported for organization", "Unable to parse manifest expiration")
+_MANIFEST_RX = re.compile("|".join(re.escape(m) for m in MANIFEST_MSGS))
+_SYNC_PRODUCT = re.compile(r"product '([^']*)'")
+
+
+def _manifest_org(l, msg):
+    rest = l[l.find(msg) + len(msg):]
+    rest = re.sub(r"^(?:anization)?[\s:]*", "", rest)
+    # the name only: the message goes on after it (", or it has expired, or been deleted. skipping insights sync")
+    rest = re.sub(r",? or it has expired\b.*$|\. skipping \w+ sync.*$", "", rest).strip().strip(".").strip("'\"")
+    return rest[:80] or "(no organization in the line)"
+
+
+def check_manifest(t, ctx):
+    title = "manifest missing or Red Hat repositories not syncing"
+    limit = ("production.log says an organization has no manifest (the nightly check logs it at INFO level, and its task ends in success), "
+             "or no Red Hat repository sync succeeded in the task table")
+    if ctx.get("role") != "satellite":
+        return _issue("manifest", title, "NA", "applies to a Satellite")
+    ref = ref_time(ctx)
+    found, detail, srcs, clear, cannot = [], [], [], [], []
+    chunks, _, cov = read_log_family(t, PROD, ctx)
+    jp = j620_read(t, ctx, "prod") if not chunks else None      # 6.20: the foreman unit's journal lines
+    plog = "production.log"
+    if jp and jp["n"]:
+        chunks, cov = [(jp["rel"], jp["text"])], "%s foreman lines of %s" % (fmt_n(jp["n"]), jp["rel"])
+        plog = "the Foreman log in the journal"         # 6.20 has no production.log: say what was read
+        limit = limit.replace("production.log says", "the Foreman log (on 6.20 the foreman container's lines in the journal) says")
+    if not chunks:
+        cannot.append("production.log is not in this report" if not ctx.get("containerized") else "no line of the foreman container is in this report's journal files or var/log/messages")
+    else:
+        srcs += [r for r, _ in chunks]
+        orgs = {}
+        for r, tx in chunks:
+            for l in _lines_with(tx, _MANIFEST_RX, MANIFEST_MSGS):
+                msg = _MANIFEST_RX.search(l).group(0)
+                key = _manifest_org(l, msg)          # one row per organization, whatever the message
+                mt = _ANY_TIME_S.search(l[:60])
+                w = parse_when("%s %s" % mt.groups()) if mt else None
+                e = orgs.setdefault(key, {"days": set(), "first": None, "last": None, "n": 0, "msgs": {}})
+                e["n"] += 1
+                e["msgs"][msg] = e["msgs"].get(msg, 0) + 1
+                if w:
+                    e["days"].add(w.date())
+                    e["first"] = w if e["first"] is None or w < e["first"] else e["first"]
+                    e["last"] = w if e["last"] is None or w > e["last"] else e["last"]
+        if orgs:
+            order = sorted(orgs.items(), key=lambda kv: kv[0])
+            found.append("manifest lines for %s: %s%s" % (plural(len(order), "organization"),
+                                                        ", ".join("%s on %s" % (o, plural(len(e["days"]) or e["n"], "night" if len(e["days"]) else "line")) for o, e in order[:5]),
+                                                        " and %d more" % (len(order) - 5) if len(order) > 5 else "")
+                         + ((" (%s, %s)" % (plog, cov)) if plog != "production.log" else " (production.log %s)" % cov))
+            detail.append("manifest lines per organization (%s, %s):" % (plog, cov))
+            ow = min(60, max([len(o) for o, _ in order] + [12]))
+            detail.append("  %-*s  %-9s  %-16s  %-16s  %s" % (ow, "ORGANIZATION", "NIGHTS", "FIRST", "LAST", "LINES, BY MESSAGE"))
+            detail += [("  %-*s  %-9s  %-16s  %-16s  %s" % (ow, cut_words(o, ow), plural(len(e["days"]), "night"), e["first"].strftime("%Y-%m-%d %H:%M") if e["first"] else "-",
+                                                         e["last"].strftime("%Y-%m-%d %H:%M") if e["last"] else "-",
+                                                         " · ".join("%d × '%s'" % (n, m) for m, n in sorted(e["msgs"].items(), key=lambda kv: -kv[1])))) for o, e in order]
+        else:
+            clear.append("no manifest line in %s (%s)" % (plog, cov))
+    rows, kind, rel, hdr = task_rows(t)
+    if kind == "error":
+        first = ((t.read([rel], limit=4096)[0] or "").strip().splitlines() or [""])[0][:160]
+        cannot.append("%s holds an error message instead of the tasks: the database query failed when sos ran%s" % (rel, pg_damage_hint(first)))
+    elif rows is None or kind not in ("csv", "pipe"):
+        cannot.append("the task table is not in this report" if rows is None else "%s could not be read as a table" % rel)
+    elif "action" not in hdr:
+        cannot.append("the task table has no action column (older sos): Red Hat repository syncs cannot be told from the others")
+    else:
+        srcs.append(rel)
+        starts = [w for w in (db_host(r.get("started_at"), ctx) for r in rows) if w]      # host time, as the logs
+        span = ("%s → %s" % (min(starts).strftime("%Y-%m-%d"), max(starts).strftime("%Y-%m-%d"))) if starts else "?"
+        rh = []
+        for r in rows:
+            if not (r.get("label") or "").endswith("Repository::Sync"):
+                continue
+            m = _SYNC_PRODUCT.search(r.get("action") or "")
+            if not m or not m.group(1).startswith("Red Hat"):
+                continue
+            w = db_host(r.get("started_at"), ctx)
+            rh.append((w or datetime.datetime.min, r))
+        rh.sort(key=lambda x: x[0])
+        ok = [x for x in rh if x[1].get("result") == "success"]
+
+        def done(xs):
+            return [x for x in xs if x[1].get("state") in ("stopped", "paused") and x[1].get("result") in ("error", "warning")]
+        def res(xs):
+            # in plain words: a sync that ended with a warning is said so, not called a failure (E2)
+            c = {}
+            for x in xs:
+                c[x[1].get("result") or "?"] = c.get(x[1].get("result") or "?", 0) + 1
+            word = {"error": "%d failed", "warning": "%d ended with warning", "success": "%d succeeded", "pending": "%d pending"}
+            return ", ".join((word[k] % n) if k in word else "%s %d" % (k, n) for k, n in sorted(c.items()))
+        if not rh:
+            clear.append("no Red Hat repository sync in the task table (it covers %s)" % span)
+        elif not ok and done(rh):
+            # never a success in the table: its first day is not a last-success date (E1)
+            found.append("no Red Hat repository sync succeeded: none in the task table (from %s; it covers %s): %s tried, %s" % (min(starts).strftime("%Y-%m-%d"), span, len(rh), res(rh)))
+        elif ok:
+            last = ok[-1][0]
+            after = [x for x in rh if x[0] > last]
+            if done(after) and len(done(after)) == len([x for x in after if x[1].get("state") in ("stopped", "paused")]) and ref and (ref - last).days >= 2:
+                found.append("no Red Hat repository sync succeeded since %s host time (the task table covers %s): %d tried since, %s" % (last.strftime("%Y-%m-%d %H:%M"), span, len(done(after)), res(done(after))))
+            else:
+                clear.append("the last Red Hat repository sync that succeeded started %s host time (the task table covers %s)" % (last.strftime("%Y-%m-%d %H:%M"), span))
+        else:
+            clear.append("%s, none finished yet" % plural(len(rh), "Red Hat repository sync"))
+        if rh:
+            detail.append("Red Hat repository syncs in the task table (%s), newest first, in host time:" % span)
+            detail += ["  %s  %-8s %-8s %s" % (w.strftime("%Y-%m-%d %H:%M") if w != datetime.datetime.min else "-", r.get("state", ""), r.get("result", ""), cut_words(r.get("action") or "", 220))
+                       for w, r in rh[::-1][:12]]
+    if found:
+        return _issue("manifest", title, "FOUND", " · ".join(found), detail + ["(" + c + ")" for c in cannot], limit, "", srcs)
+    if cannot:
+        return _issue("manifest", title, "CANNOT", " · ".join(cannot + clear), detail, limit, "", srcs)
+    return _issue("manifest", title, "CLEAR", " · ".join(clear), detail, limit, "", srcs)
+
+
+# -- last satellite-maintain run failed (S11)
+FM_LOG = "var/log/foreman-maintain/foreman-maintain.log"
+_FM_LINE = re.compile(r"^([A-Z]), \[(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d)[^#\]]*#(\d+)\]")
+_FM_START = re.compile(r"command with arguments \[(.*)\]")
+# runs that only show something: they cannot leave the system half changed (checks that fail still count)
+_FM_SHOW = re.compile(r"^(service (status|list)|report (generate|condense)|maintenance-mode status|plugin list|upgrade list-versions|"
+                      r"health (list|list-tags)|packages (status|is-locked)|.*\s(-h|--help)|-h|--help|--version)(\s|$)")
+
+
+def maint_runs(t, ctx):
+    """satellite-maintain runs from its log and rotated copies, oldest first: {start, args, rel, errors[(rel, line)]},
+    plus the "covers" text. A run's lines carry its process id; an error line's next lines (dnf's own message) are kept."""
+    got = getattr(t, "_fm_runs", None)
+    if got is not None:
+        return got
+    chunks, _, cov = read_log_family(t, [FM_LOG], ctx)
+    runs, cur, last_err = [], {}, None
+    for rel, text in reversed(chunks):                     # oldest copy first
+        for l in text.splitlines():
+            m = _FM_LINE.match(l)
+            if not m:
+                if last_err is not None and l.strip() and len(last_err["errors"]) < FM_ERR_KEEP:
+                    last_err["errors"].append((rel, l.strip()))
+                continue
+            lvl, when, pid = m.groups()
+            s_ = _FM_START.search(l)
+            if s_:
+                args = " ".join(re.findall(r'"([^"]*)"', s_.group(1)))
+                cur[pid] = {"start": parse_when(when), "args": args, "rel": rel, "errors": []}
+                runs.append(cur[pid])
+                last_err = None
+                continue
+            r = cur.get(pid)
+            if r is not None and (lvl in ("E", "F") or "ended up in failing state" in l or re.search(r"Scenario \[.*\] failed", l)):
+                if len(r["errors"]) < FM_ERR_KEEP:
+                    r["errors"].append((rel, l))
+                last_err = r
+            else:
+                last_err = None
+    allr = sorted([r for r in runs if r["start"]], key=lambda r: r["start"])
+    for i, r in enumerate(allr):
+        r["shows"] = bool(_FM_SHOW.match(r["args"].strip()))
+        r["until"] = allr[i + 1]["start"] if i + 1 < len(allr) else None
+    _dnf_failures(t, ctx, [r for r in allr if not r["shows"]])
+    runs = [r for r in allr if not r["shows"]]
+    t._fm_runs = (runs, cov)
+    t._fm_shows = [r for r in allr if r["shows"]]
+    return t._fm_runs
+
+
+FM_ERR_KEEP = 3000         # error lines kept per run: dnf can print hundreds of problem lines before its final "Error:" block
+_DNF_CRIT = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\S*\s+CRITICAL\s+(.*)")
+
+
+def _dnf_failures(t, ctx, runs):
+    """'satellite-maintain packages update/install' runs dnf, and a dnf failure may not reach satellite-maintain's own
+    log: a CRITICAL line in dnf.log while such a run was going (before the next run started, within 2 hours) counts as
+    that run's error."""
+    pk = [r for r in runs if re.match(r"packages (update|install|upgrade)\b", r["args"].strip()) and not r["errors"]]
+    if not pk:
+        return
+    chunks, _, _ = read_log_family(t, ["var/log/dnf.log"], ctx)
+    crit = []
+    for rel, tx in chunks:
+        if "CRITICAL" not in tx:
+            continue
+        lines = tx.splitlines()
+        for i, l in enumerate(lines):
+            m = _DNF_CRIT.match(l)
+            if m:
+                crit.append((parse_when(m.group(1).replace("T", " ")), rel, [l] + [x for x in lines[i + 1:i + 4] if x.strip() and not _DNF_CRIT.match(x) and not re.match(r"^\d{4}-", x)]))
+    for r in pk:
+        end = min([x for x in (r.get("until"), r["start"] + datetime.timedelta(hours=2)) if x])
+        for w, rel, ls in crit:
+            if w and r["start"] <= w <= end:
+                r["errors"] += [(rel, x) for x in ls]
+                r["dnf"] = rel                       # the failure came from dnf.log, not satellite-maintain's own log
+                break
+
+
+def maint_failed_lines(t, ctx, days=30):
+    """Section 06: one line per failed satellite-maintain run in the last `days` days, the same runs the issue check counts:
+    time, command, the line that says why, and the file it is in. (lines, note)."""
+    runs, cov = maint_runs(t, ctx)
+    since = ref_time(ctx) - datetime.timedelta(days=days)
+    rs = [r for r in runs if r["start"] >= since]
+    failed = [r for r in rs if r["errors"]]
+    out = []
+    for r in failed[::-1]:
+        why = _fm_error_block(r["errors"])
+        w = why[0] if why else "%s: %s" % (r["errors"][0][0].rsplit("/", 1)[-1], r["errors"][0][1])
+        f_, txt = w.split(": ", 1) if ": " in w else ("", w)
+        txt = re.sub(r"^\d{4}-\d\d-\d\dT[\d:]+\S* (CRITICAL|ERROR) ", "", txt)      # a dnf.log line: the row has its time already
+        if txt.rstrip().endswith(":") and len(why) > 1:
+            txt = txt.rstrip() + " " + why[1].split(": ", 1)[-1]
+        out.append("%s  %-34s %s  (%s)" % (r["start"].strftime("%Y-%m-%d %H:%M"), clean(r["args"], 34), clean(txt, 150), f_))
+    nd = sum(1 for r in failed if r.get("dnf"))
+    note = join_notes("%s of %s failed" % (len(failed), plural(len(rs), "run")) if rs else "", "the runs the POTENTIAL ISSUES check counts",
+                      "read: " + (cov or FM_LOG) + (" + dnf.log (the dnf failure of %s)" % ("a packages run" if nd == 1 else "%d packages runs" % nd) if nd else ""))
+    return out, note
+
+
+def check_maintfail(t, ctx):
+    title = "last satellite-maintain run failed"
+    limit = "the newest satellite-maintain run that can change the system logged an error (an E line, a failed scenario, or a failed step)"
+    if ctx.get("role") not in ("satellite", "capsule"):
+        return _issue("maintfail", title, "NA", "applies to a Satellite or Capsule")
+    if ctx.get("containerized") and not t.listdir("var/log/foreman-maintain"):
+        return _issue("maintfail", title, "NA", "Satellite 6.20 (containerized): satellite-maintain is not on this host (no var/log/foreman-maintain/)")
+    if not t.exists(FM_LOG) and not t.glob(FM_LOG + "*"):
+        return _issue("maintfail", title, "CANNOT", "%s is not in this report" % FM_LOG, limit=limit, see="s06")
+    runs, cov = maint_runs(t, ctx)
+    if not runs:
+        return _issue("maintfail", title, "CLEAR", "no run that changes anything in the log (read: %s)" % (cov or FM_LOG), [], limit, "s06", [FM_LOG])
+    last = runs[-1]
+    since = ref_time(ctx) - datetime.timedelta(days=30)
+    runs = [r for r in runs if r["start"] >= since] or [last]          # the period the summary speaks of: the last 30 days
+    failed = [r for r in runs if r["errors"]]
+    srcs = sorted(set([last["rel"]] + [x for r in failed[-3:] for x, _ in r["errors"]]))
+    shows = [r for r in getattr(t, "_fm_shows", []) if r["start"] >= since and r["errors"]]
+    tail = " · in the last 30 days %s of %s failed%s (counted: commands that can change the system, such as update, upgrade, packages, " \
+           "service start/stop/restart, backup, restore; status, report and list commands are not)%s · read: %s" % (
+               len(failed), plural(len(runs), "run"),
+               (", the first on %s (%s)" % (failed[0]["start"].strftime("%Y-%m-%d %H:%M"), failed[0]["args"][:40])) if failed and failed[0] is not last else "",
+               (" · not counted: %s with errors, the last '%s' on %s" % (plural(len(shows), "status/report run"), shows[-1]["args"][:30], shows[-1]["start"].strftime("%Y-%m-%d %H:%M"))) if shows else "",
+               cov or FM_LOG) + ((" + dnf.log for %s" % ("a packages run" if sum(1 for r in failed if r.get("dnf")) == 1 else "%d packages runs" % sum(1 for r in failed if r.get("dnf")))) if any(r.get("dnf") for r in failed) else "")
+    if not last["errors"]:
+        svc = re.match(r"service (start|restart)", last["args"].strip())
+        return _issue("maintfail", title, "CLEAR", "the last run, 'satellite-maintain %s' on %s, ended without an error line%s%s" % (
+            last["args"][:60], last["start"].strftime("%Y-%m-%d %H:%M"),
+            " (its log does not show whether the services stayed up: see 'required service not running')" if svc else "", tail), [], limit, "s06", srcs)
+    detail = _fm_error_block(last["errors"])
+    first = detail[0].split(": ", 1)[1] if detail else last["errors"][0][1]
+    if first.rstrip().endswith(":") and len(detail) > 1:          # 'Error: Transaction test error:' says why on its next line
+        first = first.rstrip() + " " + detail[1].split(": ", 1)[1]
+    return _issue("maintfail", title, "FOUND", "'satellite-maintain %s' on %s: %s%s" % (last["args"][:60], last["start"].strftime("%Y-%m-%d %H:%M"),
+                  clean(first, 220), tail), detail, limit, "satellite-maintain runs that failed", srcs)
+
+
+_FM_PREFIX = re.compile(r"^[A-Z], \[[^\]]*\]\s*[A-Z]+ -- [^:]*:\s*")
+
+
+def _fm_error_block(errors):
+    """The lines that say why a run failed, first: dnf's final 'Error:' block (Transaction test error and the conflicting
+    files) rather than the dependency lines before it, then the failed step's heading. ['file: line', ...]."""
+    ls = [(r.rsplit("/", 1)[-1], _FM_PREFIX.sub("", l).strip()) for r, l in errors]
+    idx = [i for i, (_, l) in enumerate(ls) if re.search(r"^Error:|Transaction (test|check) error|CRITICAL\s+Error", l)]
+    head = next((i for i, (_, l) in enumerate(ls) if re.search(r"Failed executing|failed|Failed", l)), 0)
+    if idx:
+        i = idx[-1]
+        block_ = ls[i:i + 6]
+        rest = [ls[head]] if head < i else []
+        pick = block_ + rest
+    else:
+        pick = ls[:10]
+    return ["%s: %s" % (f, clean(l, 220)) for f, l in pick if l]
+
+
+# -- content access failing (U12): yum or dnf refused by the server for a Red Hat repository
+CONTENT_DAYS = 7
+CONTENT_LOGS = (["var/log/dnf.log"], ["var/log/dnf.librepo.log"], ["var/log/rhsm/rhsm.log"])
+_CONTENT_LITS = ("[Errno 14]", "Status code: ", "Curl error (")
+_CONTENT_RX = re.compile(r"(https?://\S+?): \[Errno 14\] (?:HTTPS? Error (\d{3})|curl#(\d+) - \"?([^\"]*))|"
+                         r"Status code: (\d{3}) for (https?://\S+)|Curl error \((\d+)\): (.*?) for (https?://\S+)")
+_CONTENT_SSL = set(["35", "51", "53", "54", "58", "59", "60", "66", "77", "80", "82", "83", "90", "91"])     # curl's TLS errors
+_REDHAT_PATH = re.compile(r"/content/(?:dist|els|eus|aus|e4s|tus|beta|htb|fast-datapath)/|//cdn\.redhat\.com/")
+_CONTENT_TIME = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d")
+
+
+def check_content(t, ctx):
+    title = "content access failing"
+    limit = ("yum or dnf got 403, 404 or a TLS error for a Red Hat repository (a path under /content/dist, /content/els, ... "
+             "or cdn.redhat.com) in the last %d days of dnf.log, dnf.librepo.log or rhsm.log; yum on RHEL 7 prints its errors "
+             "on the terminal, and rhsm.log has them only when the product-id plugin met them" % CONTENT_DAYS)
+    if ctx.get("role") != "rhel":
+        return _issue("content", title, "NA", "a client check: on a Satellite or Capsule, see 403s by client in the Apache section (14) and the sync checks")
+    ref = ref_time(ctx)
+    cut = ref - datetime.timedelta(days=CONTENT_DAYS)
+    groups, read, srcs = {}, [], []
+    for cands in CONTENT_LOGS:
+        chunks, _, _ = read_log_family(t, cands, ctx, since=cut)
+        for rel, text in chunks:
+            read.append(rel)
+            starts = set()
+            for lit in _CONTENT_LITS:
+                pos = text.find(lit)
+                while pos >= 0:
+                    starts.add(text.rfind("\n", 0, pos) + 1)
+                    le = text.find("\n", pos)
+                    pos = text.find(lit, le if le >= 0 else len(text))
+            for ls in sorted(starts):
+                le = text.find("\n", ls)
+                l = text[ls:le if le >= 0 else len(text)]
+                m = _CONTENT_RX.search(l)
+                if not m:
+                    continue
+                if m.group(1):
+                    url, code = m.group(1), m.group(2) or ("curl %s" % m.group(3))
+                elif m.group(5):
+                    url, code = m.group(6), m.group(5)
+                else:
+                    url, code = m.group(9), "curl %s" % m.group(7)
+                if code.startswith("curl"):
+                    if code.split()[1] not in _CONTENT_SSL:
+                        continue
+                    code = "TLS (%s)" % code
+                elif code not in ("403", "404"):
+                    continue
+                if not _REDHAT_PATH.search(url):
+                    continue
+                # the time: on the line, else on the dated line just above it (yum's URL line follows its [ERROR] line);
+                # a line deep in a Python traceback repeats an error already counted, and is not counted again
+                w, p, back = None, ls, 0
+                while w is None and back < 6:
+                    if _CONTENT_TIME.match(text, p):
+                        w = parse_when(text[p:p + 25].replace("T", " ")[:19])
+                        break
+                    if p == 0:
+                        break
+                    p, back = text.rfind("\n", 0, p - 1) + 1, back + 1
+                if w is None or w < cut or w > ref + datetime.timedelta(hours=1):
+                    continue
+                host = re.sub(r"^https?://", "", url).split("/", 1)[0]
+                repo = re.sub(r"/(?:repodata/.*|Packages/.*|[^/]*\.rpm)$", "", url.split("/content/", 1)[-1] if "/content/" in url else url)
+                g = groups.setdefault((host, code), {"n": 0, "repos": set(), "last": None, "ex": (rel, l)})
+                g["n"] += 1
+                g["repos"].add(repo)
+                if g["last"] is None or w >= g["last"]:
+                    g["last"], g["ex"] = w, (rel, l)
+                if rel not in srcs:
+                    srcs.append(rel)
+    if not read:
+        return _issue("content", title, "CANNOT", "neither dnf.log nor rhsm.log is in this report", limit=limit, see="download and connection failures")
+    if not groups:
+        return _issue("content", title, "CLEAR", "no 403, 404 or TLS error for a Red Hat repository in the last %d days of %s" % (
+            CONTENT_DAYS, ", ".join(sorted(set(r.rsplit("/", 1)[-1] for r in read)))), [], limit, "download and connection failures", read[:3])
+    order = sorted(groups.items(), key=lambda kv: (-kv[1]["n"], kv[0]))
+    val = " · ".join("%s: %s × %s (%s) · last logged here %s" % (h, c, fmt_n(g["n"]), plural(len(g["repos"]), "repository", "repositories"),
+                                                                g["last"].strftime("%Y-%m-%d %H:%M")) for (h, c), g in order[:3]) + \
+        " · counted once per failed request (a traceback's repeat is not counted) · from this host's own logs: the server's access log can hold later ones"
+    detail = ["%-16s  %6s  %-30s %-12s %s" % ("LAST", "ERRORS", "SERVER", "ERROR", "REPOSITORIES (path under /content/)")]
+    for (h, c), g in order[:10]:
+        rs = sorted(g["repos"])
+        detail.append("%-16s  %6s  %-30s %-12s %s" % (g["last"].strftime("%Y-%m-%d %H:%M"), fmt_n(g["n"]), h[:30], c, ", ".join(rs[:3]) + (" +%d" % (len(rs) - 3) if len(rs) > 3 else "")))
+    detail += ["%s: %s" % (g["ex"][0], clean(g["ex"][1], 220)) for _, g in order[:3]]
+    return _issue("content", title, "FOUND", val, detail, limit, "download and connection failures", srcs)
+
+
+# -- Satellite 6.20 (containerized) only: listed after the others, on such a report only
+LOGSPAN_HOURS = 24              # how far back the Satellite units' lines should reach (D8)
+LOGSPAN_SLACK = 10              # minutes: a unit whose lines start this close to its own start reaches its start
+
+
+def check_logspan(t, ctx):
+    title = "Satellite logs reach back less than %d hours" % LOGSPAN_HOURS
+    limit = ("a Satellite unit's lines in this report (its own journal file, the full journal or var/log/messages, whichever reaches furthest back) start less than "
+             "%d hours before collection, and later than the unit's own start, in a log whose Satellite lines all start less than %d hours before collection; "
+             "or journald keeps the journal in memory only (Storage=volatile, or Storage=auto with no var/log/journal)" % (LOGSPAN_HOURS, LOGSPAN_HOURS))
+    cv = journal_coverage(t, ctx)
+    if not cv or not cv["reach"]:
+        return _issue("logspan", title, "CANNOT", "no Satellite unit journal file and no Satellite unit line in %s or %s" % (J620_FULL, J620_MSGS),
+                      limit=limit, see="journal coverage")
+    ref = cv["ref"]
+    st, srel = cv["status"] or {}, cv["strel"]
+    short, ok = [], []
+    for u in sorted(cv["reach"]):
+        w, rel = cv["reach"][u]
+        base = u.split("@")[0]
+        starts = [parse_when(d["since"]) for k, d in st.items() if (k.startswith(base + "@") if "@" in u else k == u or k == u + ".service") and d.get("since")]
+        starts = [x for x in starts if x]
+        start = min(starts) if starts else ctx.get("boot_time")
+        back = ref - w
+        quiet = u in cv["covered"] and ref - cv["covered"][u][0] >= datetime.timedelta(hours=LOGSPAN_HOURS)     # another Satellite unit's lines in the same log reach back far enough: this one was quiet
+        if back >= datetime.timedelta(hours=LOGSPAN_HOURS) or quiet or (start is not None and w <= start + datetime.timedelta(minutes=LOGSPAN_SLACK)):
+            ok.append(u)
+        else:
+            short.append((back, u, rel, start))
+    sets = dict((k, (v, r)) for k, v, r in cv["sets"])
+    store = sets.get("Storage", ("auto", None))
+    volatile = store[0].lower() == "volatile" or (store[0].lower() == "auto" and cv["persistent"] is False)
+    size = ("SystemMaxUse=%s (%s)" % sets["SystemMaxUse"]) if "SystemMaxUse" in sets else ""
+    none = ("no line in any source: %s" % ", ".join(cv["nolines"])) if cv["nolines"] else ""
+    detail = coverage_block(t, ctx)["lines"]
+    # every file the table read, then the settings and the unit states
+    srcs = [r for r, _, _ in cv["files"]] + [r for r, sp in ((J620_FULL, cv["full"]), (J620_MSGS, cv["msgs"])) if sp is not None]
+    srcs += [r for _, _, r in cv["sets"]] + [x for x in (cv["durel"], srel) if x]
+    srcs = sorted(set(srcs), key=srcs.index)
+    if short or volatile:
+        short.sort()
+        bits = []
+        if short:
+            # the shortest first, each with the source it was measured in; the longest of them only as the best case
+            bits.append("shortest: %s %s (%s)" % (short[0][1], _ago_short(short[0][0]), short[0][2].split("/")[-1] if short[0][2] != J620_MSGS else J620_MSGS)
+                        + ("".join(", %s %s" % (u, _ago_short(b)) for b, u, _, _ in short[1:3]))
+                        + (" and %d more under %d h" % (len(short) - 3, LOGSPAN_HOURS) if len(short) > 3 else ""))
+            if len(short) > 1:
+                bits.append("best case: %s %s" % (short[-1][1], _ago_short(short[-1][0])))
+            own = [ref - sp[u][0] for r, us, sp in cv["files"] for u in us if u in sp and sp[u][0]]
+            if own and max(own) < short[0][0]:
+                bits.append("the units' own journal files: %s at most" % _ago_short(max(own)))
+        if none:
+            bits.append(none)
+        if volatile:
+            bits.append("Storage=%s%s" % (store[0], " (%s)" % store[1] if store[1] else "") + (" and no var/log/journal" if store[0].lower() == "auto" else ""))
+        if size:
+            bits.append(size)
+        iss = _issue("logspan", title, "FOUND", " · ".join(bits), detail, limit, "journal coverage", srcs)
+        iss["short"] = dict((u, (_ago_short(b), rel)) for b, u, rel, _ in short)       # per unit: for the Learn map, which lights each part's box
+        return iss
+    return _issue("logspan", title, "CLEAR", "every Satellite unit with lines reaches back %d h or to its start, or is in a log that does (%s)%s%s" % (
+        LOGSPAN_HOURS, plural(len(ok), "unit"), (" · " + none) if none else "", (" · " + size) if size else ""), detail, limit, "journal coverage", srcs)
+
+
+def check_containers(t, ctx):
+    title = "container not running, failing its health check, out of memory or restarted"
+    limit = ("a container that is meant to keep running (not a one-shot job: Type=oneshot, or a foreman-recurring@ timer job) is not 'running'; or podman reports it "
+             "as failing its health check; or OOMKilled is true; or podman's RestartCount or systemd's NRestarts for its unit is above 0")
+    rows, srcs = podman_containers(t)
+    if not rows:
+        return _issue("containers", title, "CANNOT", "neither sos_commands/podman/podman_ps_-a nor a sos_commands/podman/containers/podman_inspect_* file is in this report",
+                      limit=limit, see="containers:")
+    names, oneshot = quadlet_units(t)
+    show, shrel = unit_show(t)
+    bad, detail = [], []
+    for r in rows:
+        job = r["name"] in oneshot or r["name"].startswith("foreman-recurring") or (r.get("unit") or "").startswith("foreman-recurring@")
+        nr = _show_int(show.get(r.get("unit") or ""), "NRestarts") if show else None
+        why = []
+        if r["state"] != "running" and not job:
+            why.append("%s%s" % (r["state"], " %s" % r["exit"] if r.get("exit") is not None else ""))
+        if r.get("health") == PODMAN_HEALTH_BAD:
+            why.append("health check failing (podman: %s)" % r["health"])
+        if r.get("oom"):
+            why.append("out of memory (OOMKilled)")
+        if (r.get("restarts") or 0) > 0 or (nr or 0) > 0:
+            why.append("restarted %s" % plural(max(r.get("restarts") or 0, nr or 0), "time"))
+        if why:
+            bad.append("%s %s" % (r["name"], ", ".join(why)))
+        detail.append("%-36s %-12s health %-9s restarts %s%s  oom %s%s" % (r["name"], r["state"] + (" %s" % r["exit"] if r.get("exit") is not None and r["state"] != "running" else ""),
+                                                                      r.get("health") or "-", "-" if r.get("restarts") is None else r["restarts"], ("/%d" % nr) if nr is not None else "",
+                                                                      "-" if r.get("oom") is None else ("yes" if r["oom"] else "no"), "  (one-shot job)" if job else ""))
+    src = srcs[:1] + sorted(set(srcs[1:]))[:3] + ([shrel] if shrel else [])
+    if bad:
+        return _issue("containers", title, "FOUND", " · ".join(bad[:4]) + (" and %d more" % (len(bad) - 4) if len(bad) > 4 else ""), detail, limit, "containers:", src)
+    nrun = sum(1 for r in rows if r["state"] == "running")
+    return _issue("containers", title, "CLEAR", "%s running, none failing its health check, none out of memory, none restarted" % plural(nrun, "container"), detail, limit, "containers:", src)
+
+
+def check_mixedver(t, ctx):
+    title = "containers on mixed Satellite versions"
+    limit = "the containers (not the images on disk: an old image can stay after an update) carry more than one satellite-version label"
+    rows, srcs = podman_containers(t)
+    have = [r for r in rows if r.get("version")]
+    if not have:
+        return _issue("mixedver", title, "CANNOT", "no container inspect file with a satellite-version label is in this report (sos_commands/podman/containers/podman_inspect_*)",
+                      limit=limit, see="containers:")
+    by = {}
+    for r in have:
+        by.setdefault(r["version"], []).append(r["name"])
+    detail = ["%-10s %s" % (v, ", ".join(by[v])) for v in sorted(by, key=_vkey, reverse=True)]
+    nolab = [r["name"] for r in rows if not r.get("version")]
+    if nolab:
+        detail.append("no satellite-version label (not a Satellite image): %s" % ", ".join(nolab))
+    src = sorted(set(r["src"] for r in have if r.get("src")))[:4]
+    if len(by) > 1:
+        return _issue("mixedver", title, "FOUND", " · ".join("%s: %s" % (v, plural(len(by[v]), "container")) for v in sorted(by, key=_vkey, reverse=True)), detail, limit, "containers:", src)
+    return _issue("mixedver", title, "CLEAR", "%s, all %s" % (plural(len(have), "Satellite container"), list(by)[0]), detail, limit, "containers:", src)
+
+
+def check_health(t, ctx):
+    title = "foremanctl health failed"
+    limit = "foremanctl health, as sos ran it at collection, ended with failed or unreachable above 0 in its PLAY RECAP, or logged a fatal task"
+    h = foremanctl_health(t)
+    if h is None:
+        return _issue("health", title, "CANNOT", "%s is not in this report" % FCTL_HEALTH, limit=limit, see="foremanctl health")
+    detail = []
+    for n, task, ls in h["fatals"]:
+        detail.append("TASK [%s]" % task)
+        detail += ["    " + x for x in ls[:8]]
+    if h["roles"]:
+        detail.append("checks run: " + ", ".join("%s%s" % (r, "" if st == "ok" else " (%s)" % st) for r, st in h["roles"]))
+    detail.append("PLAY RECAP  " + (h["recap"] or "(none)"))
+    if h["fatals"] or (h["failed"] or 0) > 0 or (h["unreachable"] or 0) > 0:
+        failed = [r for r, st in h["roles"] if st == "failed"]
+        val = ("%s: %s" % (plural(len(failed), "check"), ", ".join(failed))) if failed else "failed=%s unreachable=%s" % (h["failed"], h["unreachable"])
+        first = next((x for _, _, ls in h["fatals"] for x in ls[1:] if "msg:" in x), "")
+        return _issue("health", title, "FOUND", val + ((" (%s)" % clean(first.strip(), 100)) if first else ""), detail, limit, "foremanctl health", [h["rel"]])
+    if h["failed"] is None:
+        return _issue("health", title, "CANNOT", "%s has no PLAY RECAP: the output was cut, or the run did not finish" % h["rel"], detail, limit, "foremanctl health", [h["rel"]])
+    nok = sum(1 for _, st in h["roles"] if st == "ok")
+    return _issue("health", title, "CLEAR", "%s ok%s · failed=0" % (plural(nok, "check"), (", %d skipped" % sum(1 for _, st in h["roles"] if st == "skipped")) if any(st == "skipped" for _, st in h["roles"]) else ""),
+                  detail, limit, "foremanctl health", [h["rel"]])
+
+
+def check_deployfail(t, ctx):
+    title = "last deploy failed"
+    limit = ("the newest foremanctl deploy run in var/log/foremanctl/ ended with failed or unreachable above 0 in its PLAY RECAP, logged a fatal task, "
+             "or has no PLAY RECAP while a later run exists")
+    if not t.glob(FCTL_LOGS):
+        return _issue("deployfail", title, "CANNOT", "var/log/foremanctl/ is not in this report", limit=limit, see="deploy runs")
+    runs = foremanctl_runs(t)
+    deps = [r for r in runs if r["kind"] == "deploy"]
+    if not deps:
+        return _issue("deployfail", title, "CANNOT", "no deploy run in the %s of var/log/foremanctl/ (%s, none with plays and tasks)" % (plural(len(t.glob(FCTL_LOGS)), "log"), plural(len(runs), "run")),
+                      limit=limit, see="deploy runs")
+    last = deps[-1]
+    rc = last["recap"]
+
+    def line(r):
+        c = r["recap"]
+        return "%s – %s  %-6s %s  %s" % (r["start"][:16], r["end"][11:16], r["kind"], ("ok=%d changed=%d unreachable=%d failed=%d" % (c["ok"], c["changed"], c["unreachable"], c["failed"])) if c else "(no PLAY RECAP)",
+                                        r["rel"].rsplit("/", 1)[-1])
+    detail = [line(r) for r in deps[::-1][:10]]
+    for n, task, l in last["fatals"][:5]:
+        detail.append("    line %d  TASK [%s]  %s" % (n, task, l))
+    src = sorted(set(r["rel"] for r in deps))[:4]
+    where = "the run at %s (%s)" % (last["start"][:16], last["rel"].rsplit("/", 1)[-1])
+    if deploy_failed(last):
+        return _issue("deployfail", title, "FOUND", "%s %s%s" % (where, ("failed=%d unreachable=%d" % (rc["failed"], rc["unreachable"])) if rc else "logged a fatal task and has no PLAY RECAP",
+                                                               (": TASK [%s]" % last["fatals"][0][1]) if last["fatals"] else ""), detail, limit, "deploy runs", src)
+    if rc is None:
+        later = [r for r in runs if (r["start"], r["rel"]) > (last["start"], last["rel"])]
+        if later:
+            return _issue("deployfail", title, "FOUND", "%s has no PLAY RECAP, and %s after it" % (where, plural(len(later), "later run exists", "later runs exist")), detail, limit, "deploy runs", src)
+        return _issue("deployfail", title, "CANNOT", "%s has no PLAY RECAP: it was still running at collection, or the log was cut" % where, detail, limit, "deploy runs", src)
+    earlier = [r for r in deps[:-1] if deploy_failed(r)]
+    return _issue("deployfail", title, "CLEAR", "%s ended failed=0 (ok=%d changed=%d)%s" % (where, rc["ok"], rc["changed"], (" · an earlier run failed (%s)" % earlier[-1]["start"][:16]) if earlier else ""),
+                  detail, limit, "deploy runs", src)
+
+
+ISSUE_CHECKS_620 = (check_logspan, check_containers, check_mixedver, check_health, check_deployfail)
+
+
+ISSUE_CHECKS = (check_certs, check_services, check_filesystems, check_rootfree, check_noexec, check_clock, check_oom, check_paused, check_stuck, check_queued, check_pulpwait,
+                check_installer, check_maintfail, check_leapp, check_versions, check_hotfix, check_hostname, check_sizing, check_tmout, check_ipv6, check_users,
+                check_wrongmajor, check_pgdamage, check_capsule_self, check_maintmode, check_manifest, check_content)
+
+
+def unfold_for_issues(issues, secs):
+    """A block a FOUND or WAITING issue points at opens by default: its evidence is not hidden behind a fold."""
+    for x in issues or []:
+        if x["state"] not in ("FOUND", "WAIT", "NOTE") or not x["see"] or re.match(r"^s\d\d$", x["see"]):
+            continue
+        for sec in secs:
+            for b in sec["blocks"]:
+                if b["title"].startswith(x["see"]) and b.get("fold"):
+                    b["fold"] = False
 
 
 def potential_issues(t, ctx):
     """Every check, in order. A check that fails to run says so as CANNOT TELL instead of stopping the report."""
     out = []
-    for fn in ISSUE_CHECKS:
+    for fn in ISSUE_CHECKS + (ISSUE_CHECKS_620 if ctx.get("containerized") else ()):
         try:
             out.append(fn(t, ctx))
         except Exception as e:
@@ -8112,7 +12905,7 @@ def potential_issues(t, ctx):
     return out
 
 
-ISSUE_WORD = {"FOUND": "FOUND", "CANNOT": "CANNOT TELL", "CLEAR": "clear", "NA": "not applicable"}
+ISSUE_WORD = {"FOUND": "FOUND", "WAIT": "WAITING", "NOTE": "NOTE", "CANNOT": "CANNOT TELL", "CLEAR": "clear", "NA": "not applicable"}
 
 
 def issues_text(issues):
@@ -8124,12 +12917,26 @@ def issues_text(issues):
         if x["state"] == "FOUND":
             o.append("FOUND        %s: %s" % (x["title"], x["value"]))
             o += ["               " + l for l in x["detail"] if l]
-        elif x["state"] == "CANNOT":
+    for x in issues:          # queued work that is not moving, apart from what failed
+        if x["state"] == "WAIT":
+            o.append("WAITING      %s: %s" % (x["title"], x["value"]))
+            o += ["               " + l for l in x["detail"] if l]
+    for x in issues:          # facts that can be intentional
+        if x["state"] == "NOTE":
+            o.append("NOTE         %s: %s" % (x["title"], x["value"]))
+            o += ["               " + l for l in x["detail"] if l]
+    for x in issues:
+        if x["state"] == "CANNOT":
             o.append("CANNOT TELL  %s: %s" % (x["title"], x["value"]))
-    clear = [x["title"] for x in issues if x["state"] == "CLEAR"]
+    clear = [x for x in issues if x["state"] == "CLEAR"]
     na = [x["title"] for x in issues if x["state"] == "NA"]
     if clear:
-        o.append("clear        " + ", ".join(clear))
+        # each clear check says what it read: "clear" covers these checks and what they saw, not the whole report
+        o.append("clear        %d of %d checks (these checks only, not the whole report):" % (len(clear), len(issues) - len(na)))
+        for x in clear:
+            o.append("  clear      %s: %s" % (x["title"], x["value"]))
+            if "listed under this check" in (x["value"] or ""):      # the value points at its list: show it here too
+                o += ["               " + l for l in x["detail"] if l]
     if na:
         o.append("n/a          " + ", ".join(na))
     return o
@@ -8148,10 +12955,38 @@ def _issue_target(see, secs):
     return ""
 
 
-ISSUE_CLS = {"FOUND": "isf", "CANNOT": "isc", "CLEAR": "isk"}
+READ_FROM_MAX = 40      # "read from" under a check names every file it read, up to this many, then "and N more"
+ISSUE_CLS = {"FOUND": "isf", "WAIT": "isw", "NOTE": "isn", "CANNOT": "isc", "CLEAR": "isk"}
 
 
-def issues_html(ctx, secs):
+_ISSUE_PATH = r"((?:sos_commands|var/log|var/lib|var/spool|etc|proc|sys|usr|run|boot|root)/[\w@%+=./-]*[\w-])(?::(\d+))?"
+# file names at the top of a report that are also everyday words: linked in a row's "read from" list only
+_ISSUE_PLAIN_WORDS = ("free", "date", "mount", "hostname", "uptime", "last", "top", "env", "id", "w")
+
+
+def _issue_links(text, serve, t, names=(), every=False):
+    """Escaped text; with the local server, every file of this report it names opens in the viewer (at the line, when
+    one follows the name). names: the files the check read (its src), linked by their exact name too, so a file at
+    the top of the report (df, installed-rpms, ps) is a link like the rest; every=True for the "read from" list, where
+    each name is a file. Only a regular file of the report is linked: a folder, a pattern or a missing file stays text."""
+    h = esc(text)
+    if not serve:
+        return h
+
+    def isfile(rel):
+        return t is None or os.path.isfile(os.path.join(t.root, rel))
+    exact = sorted(set(n for n in names if n and "/" not in n and (every or n not in _ISSUE_PLAIN_WORDS)), key=len, reverse=True)
+    alt = _ISSUE_PATH + ("|(%s)" % "|".join(re.escape(esc(n)) for n in exact) if exact else "")
+
+    def one(m):
+        rel = html.unescape(m.group(1) or m.group(3))
+        if not isfile(rel):
+            return m.group(0)
+        return "<a href='#' class='vw ijf' data-view='%s:%s' title='open this file'>%s</a>" % (esc(rel), m.group(2) or "1", m.group(0))
+    return re.sub(r"(?<![\w/.-])(?:%s)(?![\w/-])" % alt, one, h)
+
+
+def issues_html(ctx, secs, serve=False, t=None):
     issues = ctx.get("issues") or []
     if not issues:
         return ""
@@ -8167,21 +13002,26 @@ def issues_html(ctx, secs):
 
     def row(x, open_=False):
         det = "\n".join(x["detail"])
-        body = ("<pre class='out'>%s</pre>" % esc(det) if det else "") + ("<div class='ijlim'>limit: %s%s</div>" % (esc(x["limit"]), (" · read from " + esc(", ".join(x["src"][:4]))) if x["src"] else "") if x["limit"] else "")
+        L = lambda v, every=False: _issue_links(v, serve, t, x["src"], every)
+        body = ("<pre class='out'>%s</pre>" % L(det) if det else "") + ("<div class='ijlim'>limit: %s%s</div>" % (L(x["limit"]), (" · read from " + L(", ".join(x["src"][:READ_FROM_MAX]), True) + ((" and %d more" % (len(x["src"]) - READ_FROM_MAX)) if len(x["src"]) > READ_FROM_MAX else "")) if x["src"] else "") if x["limit"] else "")
         return ("<details class='ijr'%s><summary><span class='ijs %s'>%s</span><span class='ijt'>%s</span><span class='ijv'>%s</span>%s</summary><div class='ijd'>%s</div></details>"
-                % (" open" if open_ else "", ISSUE_CLS[x["state"]], ISSUE_WORD[x["state"]], esc(x["title"]), esc(x["value"]), link(x), body))
+                % (" open" if open_ else "", ISSUE_CLS[x["state"]], ISSUE_WORD[x["state"]], esc(x["title"]), L(x["value"]), link(x), body))
     found = [x for x in issues if x["state"] == "FOUND"]
+    wait = [x for x in issues if x["state"] == "WAIT"]
+    note = [x for x in issues if x["state"] == "NOTE"]
     cannot = [x for x in issues if x["state"] == "CANNOT"]
     clear = [x for x in issues if x["state"] == "CLEAR"]
     na = [x for x in issues if x["state"] == "NA"]
-    head = " · ".join(p for p in ("<b class='isf'>%d found</b>" % len(found) if found else "", "<b class='isc'>%d cannot tell</b>" % len(cannot) if cannot else "",
+    head = " · ".join(p for p in ("<b class='isf'>%d found</b>" % len(found) if found else "", "<b class='isw'>%d waiting</b>" % len(wait) if wait else "",
+                                  "<b class='isn'>%d note%s</b>" % (len(note), "" if len(note) == 1 else "s") if note else "",
+                                  "<b class='isc'>%d cannot tell</b>" % len(cannot) if cannot else "",
                                   "<b class='isk'>%d clear</b>" % len(clear) if clear else "", ("%d not applicable" % len(na)) if na else "") if p)
     h = ["<section class='sec iss' id='s00'><div class='sh'><span class='t'>Potential issues</span><span class='s'>each check compares one value in this report with a fixed "
-         "limit · it says what crossed the limit, not why</span></div><div class='ijbox'><div class='ijhead'><span>%s</span><span class='r'>a line opens to its evidence · › goes to the block it comes from</span></div>" % head]
-    h += [row(x) for x in found + cannot]
+         "limit · it says what crossed the limit, not why</span></div><div class='ijbox'><div class='ijhead'><span>%s</span><span class='r'>a line opens to its evidence%s · › goes to the block it comes from</span></div>" % (head, " · a file name opens that file" if serve else "")]
+    h += [row(x) for x in found + wait + note + cannot]
     if clear:
         h.append("<details class='ijr ijclear'><summary><span class='ijs isk'>%s</span><span class='ijv'>%s</span>%s</summary><div class='ijd'>%s</div></details>" % (
-            "ALL CLEAR" if not found and not cannot else "%d CLEAR" % len(clear), esc(" · ".join(x["title"] for x in clear)),
+            "%d OF %d CLEAR" % (len(clear), len(issues) - len(na)), esc("these checks only, not the whole report: " + " · ".join(x["title"] for x in clear)),
             ("<span class='ijna'>not applicable: %s</span>" % esc(", ".join(x["title"] for x in na))) if na else "",
             "".join(row(x) for x in clear)))
     elif na:
@@ -8190,7 +13030,7 @@ def issues_html(ctx, secs):
     return "".join(h)
 
 
-# the analysis script, byte for byte (original/analysis-script.sh, sha256 f1a4ee1c335eff77adfe5cc3fd557222d90d7e8131fb5f73b29bb62e64c6a83d)
+# the analysis script, byte for byte (original/analysis-script.sh, sha256 eb371548acace072cdb6d78318781a15206679222c4f6a9d7e7f3228baec42e0)
 ORIG_SH = r'''#!/bin/bash
 
 #
@@ -8734,7 +13574,7 @@ report()
 #  log
 #
 #
-##grep "\"task_id\"" 02681559/0050-sosreport-pc1ustsxrhs06-2020-06-26-kfmgbpf.tar.xz/sosreport-pc1ustsxrhs06-2020-06-26-kfmgbpf/sos_commands/pulp/pulp-running_tasks | wc -l
+##grep "\"task_id\"" CASE/0050-sosreport-HOST-DATE-ID.tar.xz/sosreport-HOST-DATE-ID/sos_commands/pulp/pulp-running_tasks | wc -l
 #
 #  log "// pulp task not finished"
 #  log "$EGREP '(\"finish_time\" : null|\"start_time\"|\"state\"|\"pulp:|^})' $base_dir/sos_commands/pulp/pulp-running_tasks"
@@ -9751,18 +14591,26 @@ def _orig_cmd_html(cmd, root, t, serve):
     return "".join(h)
 
 
-def orig_html(ctx, secs, t, serve):
-    """The Report's first view: the original script's report, with the switch above it."""
+def rv_switch(orig=True, system=False):
+    """The switch at the top of each view of the Report: ORIGINAL SCRIPT | SOSVIEW | SYSTEM. The System report is the
+    third view where the build has it; '%s' is where a view puts its caption."""
+    return ("<div class='rvsw'><div class='rvbs' role='group' aria-label='which view of the Report'>"
+            + ("<button type='button' class='rvb' data-rv='orig' aria-pressed='false' title='the original analysis script, run on this report (o)'>ORIGINAL SCRIPT</button>" if orig else "")
+            + "<button type='button' class='rvb' data-rv='own' aria-pressed='false' title=\"sosview's report (o)\">SOSVIEW</button>"
+            + ("<button type='button' class='rvb' data-rv='sys' aria-pressed='false' title='the System report: the operating system under the product'>SYSTEM</button>" if system else "")
+            + "</div>%s</div>")
+
+
+def orig_html(ctx, secs, t, serve, system=False):
+    """The original script's view of the Report (first on the switch; the page opens on sosview's), with the switch above it."""
     o = ctx.get("orig") or {}
     root = o.get("root") or (os.path.abspath(t.root).rstrip("/") if t is not None else "")     # the path the script was given
     own = {}                                       # a report file -> the first sosview block that reads it
     for s in secs:
         for i, b in enumerate(s["blocks"]):
             for x in b["src"]:
-                own.setdefault(x, ("b%s-%d" % (s["num"], i), b["title"]))
-    switch = ("<div class='rvsw'><div class='rvbs' role='group' aria-label='which view of the Report'>"
-              "<button type='button' class='rvb' data-rv='orig' aria-pressed='false' title='the original analysis script, run on this report (o)'>ORIGINAL SCRIPT</button>"
-              "<button type='button' class='rvb' data-rv='own' aria-pressed='false' title=\"sosview's report (o)\">SOSVIEW</button></div>%s</div>")
+                own.setdefault(x, ("b%s-%d" % (s["num"], i), shown_title(b)))
+    switch = rv_switch(True, system)
     if o.get("text"):
         cap = ("<div class='rvcap'><span><b>the original analysis script</b> run on this report · its output as it wrote it%s</span>"
                "<span class='r'>%s · %s</span></div>" % (
@@ -9826,10 +14674,11 @@ def orig_html(ctx, secs, t, serve):
                                 break
                     refs.append(r)
             shown, more = [_orig_vis(l) for l in lines[:ORIG_SHOWN]], len(lines) - ORIG_SHOWN
-            first, rest = shown[:40], shown[40:]
-            h.append("<pre class='out'>%s</pre>" % _lines_html(first, refs=refs[:40]))
+            cut = 40 if len(shown) - 40 >= CUT_MIN else len(shown)     # fewer than CUT_MIN below the cut: show them all
+            first, rest = shown[:cut], shown[cut:]
+            h.append("<pre class='out'>%s</pre>" % _lines_html(first, refs=refs[:cut]))
             if rest:
-                h.append("<details><summary>+ %s more lines</summary><pre class='out'>%s</pre></details>" % (fmt_n(len(rest)), _lines_html(rest, refs=refs[40:])))
+                h.append("<details><summary>+ %s more lines</summary><pre class='out'>%s</pre></details>" % (fmt_n(len(rest)), _lines_html(rest, refs=refs[cut:])))
             if more > 0:
                 h.append("<div class='nc'>… %s more lines: they are in report.log</div>" % fmt_n(more))
         for a in b["after"]:
@@ -9840,6 +14689,21 @@ def orig_html(ctx, secs, t, serve):
         h.append("</div>")
         return "".join(h)
     si = 0
+    if ctx.get("containerized") and o.get("text"):
+        # Satellite 6.20: the script reads the 6.19 log files. One note above its output (which stays as it wrote it) says
+        # how many of its sections printed nothing on this report.
+        secs_o = [it for it in items if it[0] == "sec"]
+        blank = sum(1 for it in secs_o if not any((x[0] == "blk" and x[1]["out"]) or x[0] == "line" for x in it[2]))
+
+        def one_value(it):          # everything the section printed is one short value (a count such as 0, a number of CPUs)
+            outs = [l for x in it[2] if x[0] == "blk" for l in x[1]["out"] if l.strip()] + [x[1] for x in it[2] if x[0] == "line" and x[1].strip()]
+            return len(outs) == 1 and len(outs[0].strip()) <= 3
+        single = sum(1 for it in secs_o if one_value(it))
+        body.append("<div class='rv620'><b>Satellite 6.20 (containerized):</b> this script was written for Satellite 6.19 and earlier, where the services write their own "
+                    "log files. On this report <b>%d of its %d sections printed nothing</b>%s%s. Its output below is unchanged. "
+                    "<button type='button' class='rvb2' data-rv='own'>SOSVIEW ›</button> reads the 6.20 places.</div>"
+                    % (blank, len(secs_o), (" and %d more printed one short value only (a count or a number)" % single) if single else "",
+                       ", because the files they read are not in a 6.20 sosreport (Foreman, Candlepin and Pulp log to the journal now)" if blank else ""))
     heads = [it[1] for it in items if it[0] == "head"]
     if heads:                                     # the lines before the first section, as one piece
         body.append("<div class='ohead'>%s</div>" % esc("\n".join(heads)))
@@ -9864,10 +14728,53 @@ def orig_html(ctx, secs, t, serve):
              "<div class='split' data-for='oidx' data-side='left' data-rvv='orig' title='drag to resize, all the way left to hide · double-click to reset'></div>" % "".join(nav))
     main = "<main class='doc odoc' data-rvv='orig'>%s%s</main>" % (switch % cap, "".join(body))
     return aside + main, switch % ""
+KEEP_FLAGGED = 20          # a cut block keeps up to this many flagged lines from below the cut
+NEWEST_KNOWN = 8          # the short list of known strings under POTENTIAL ISSUES
+
+
+def _flag_test(ctx):
+    """A test for 'this line is flagged': evidence quoted by a FOUND issue, or a line holding a known string found in
+    this report. Package lines with a warning tag are told by the block's own 'pk' marks."""
+    ev = set()
+    for x in ctx.get("issues") or []:
+        if x["state"] in ("FOUND", "WAIT", "NOTE"):
+            ev.update(l.strip() for l in x["detail"] if len(l.strip()) >= 12)
+    frags = []
+    frx = re.compile("|".join(re.escape(f) for f in frags)) if frags else None
+    long_ev = [e for e in ev if len(e) >= 30]
+
+    def test(l):
+        st = l.strip()
+        return bool(st) and (st in ev or (len(st) >= 30 and any(st in e for e in long_ev)) or bool(frx and frx.search(l)))
+    return test
+
+
+def _flagged(b, start, test):
+    """Indexes at or after start of the block's lines that a cut must not hide."""
+    pk = b.get("pk") or []
+    out = []
+    for i in range(start, len(b["lines"])):
+        tags = pk[i] if i < len(pk) else None
+        if (tags and any(x[1] == "r" for x in tags[1])) or test(b["lines"][i]):
+            out.append(i)
+    return out
+
+
+def known_newest(ctx, n=NEWEST_KNOWN):
+    """The known strings seen last, newest first: one line each, for the top of the text report."""
+    known = ctx.get("known")
+    rows = []
+    if not rows:
+        return []
+    o = ["== KNOWN STRINGS, NEWEST: %d of %d (the full list, with causes and checks, is at the end) " % (min(n, len(rows)), len(rows))]
+    o[0] += "=" * max(4, 96 - len(o[0]))
+    return o + ["   %-16s %6s %5s  %s" % ("LAST SEEN", "LINES", "FILES", "STRING   (lines: every file scanned, current and newest rotated copies)")] + rows[:n]
+
+
 def render_text(ctx, secs, full=False, limit=25):
     o = []
-    o.append("sosview %s · %s · %s · %s%s · sos %s" % (VERSION, ctx["hostname"], ctx["os"], ctx["role"], (" " + ctx["satellite"]) if ctx.get("satellite") else "",
-                                                      ctx["sos_version"].replace("sosreport: ", "")))
+    o.append("sosview %s · %s · %s · %s%s%s · sos %s" % (VERSION, ctx["hostname"], ctx["os"], ctx["role"], (" " + ctx["satellite"]) if ctx.get("satellite") else "",
+                                                        " containerized (6.20)" if ctx.get("containerized") else "", ctx["sos_version"].replace("sosreport: ", "")))
     o.append("kernel %s · %s · collected %s" % (ctx["kernel"], ctx["uptime"].strip(), ctx["collected"]))
     o.append(" · ".join(x for x in (ctx.get("log_window", ""), "%s files" % fmt_n(ctx.get("files", 0))) if x))
     if ctx.get("partial"):
@@ -9878,6 +14785,10 @@ def render_text(ctx, secs, full=False, limit=25):
     if iss:
         o.append("")
         o += iss
+    kn = known_newest(ctx)
+    if kn:
+        o.append("")
+        o += kn
     tl = ctx.get("timeline")
     if tl and any(ln["total"] for ln in tl["lanes"]):
         o.append("")
@@ -9889,6 +14800,7 @@ def render_text(ctx, secs, full=False, limit=25):
         o.append("")
         o.append("== IN THIS REPORT: counts and times from the sections below " + "=" * 36)
         o.extend("   %-7s %s" % ("" if tg.startswith(("learn", "s")) else tg[1:3], tx) for tx, tg in itr)
+    flag = _flag_test(ctx)
     for s in secs:
         o.append("")
         head = "== %s %s " % (s["num"], s["title"].upper())
@@ -9896,7 +14808,7 @@ def render_text(ctx, secs, full=False, limit=25):
         pbs = ([])
         for b in s["blocks"]:
             o.append("")
-            o.append("// " + b["title"] + (("   [%s]" % b["note"]) if b["note"] and b["state"] == "ok" else ""))
+            o.append("// " + shown_title(b) + (("   [%s]" % b["note"]) if b["note"] and b["state"] == "ok" else ""))
             if b["cmd"]:
                 o.append(("≈ " if b["approx"] else "$ ") + b["cmd"])
             if b["state"] in ("nc", "empty") or (b["state"] == "ok" and not b["lines"]):
@@ -9904,13 +14816,20 @@ def render_text(ctx, secs, full=False, limit=25):
                 continue
             if b["state"] == "error":
                 o.append("   " + b["note"] + ":")
-            if not full and (b["title"].startswith(FOLDED_TOP) or (b.get("fold") and b["state"] == "ok")):       # folded on the page, one line here
+            if not full and b["title"].startswith(FOLDED_TOP):       # closed on the page, one line here
                 o.append("   %s (--full)" % plural(len(b["lines"]), "line"))
                 continue
-            lines = b["lines"] if full else b["lines"][:limit]
+            cut = limit if len(b["lines"]) - limit >= CUT_MIN else len(b["lines"])     # fewer than CUT_MIN below the cut: whole block
+            lines = b["lines"] if full else b["lines"][:cut]
             o.extend(lines)
-            if not full and len(b["lines"]) > limit:
-                o.append("   + %d more lines (--full)" % (len(b["lines"]) - limit))
+            if not full and len(b["lines"]) > cut:
+                keep = _flagged(b, cut, flag)
+                if keep:     # a cut never hides a flagged line: a warning-tagged package, an issue's evidence, a known string
+                    o.append("   … %s further down kept from the cut (warning tag, issue evidence or known string):" % plural(len(keep), "flagged line"))
+                    o.extend(b["lines"][i] for i in keep[:KEEP_FLAGGED])
+                    if len(keep) > KEEP_FLAGGED:
+                        o.append("   … and %d more flagged" % (len(keep) - KEEP_FLAGGED))
+                o.append("   + %d more lines (--full)" % (len(b["lines"]) - cut - min(len(keep), KEEP_FLAGGED)))
     known = ctx.get("known")
     o.append("")
     return "\n".join(o)
@@ -9943,7 +14862,7 @@ button{font:inherit}
 .blk{display:flex;flex-direction:column;gap:3px;scroll-margin-top:60px}.blk.cur{outline:1px solid var(--line2);outline-offset:6px;border-radius:2px}
 .bh{display:flex;align-items:baseline;gap:12px}.bh .t{font-weight:700}.bh .note{color:var(--dim);font-size:12px}
 .bh .act{margin-left:auto;display:flex;gap:12px;font-size:12px}.bh .act a,.bh .act button{color:var(--dim2);background:none;border:0;padding:0;cursor:pointer}.bh .act a:hover,.bh .act button:hover{color:var(--fg)}.bh .act{opacity:0;transition:opacity .12s}.blk:hover .act,.blk.cur .act,.blk:focus-within .act{opacity:1}@media (hover:none){.bh .act{opacity:1}}
-.cmd{color:var(--cmd);font-size:12px;overflow-wrap:anywhere}.cmd.approx{opacity:.85}.cmd .g{cursor:help}.itools{display:flex;flex-wrap:wrap;gap:4px 12px;padding:0 18px 10px;font-size:11.5px;color:var(--dim)}.itools a{color:var(--dim)}.itools a:hover{color:var(--fg)}.itools label{display:flex;gap:5px;align-items:center;cursor:pointer}body.hidenc .blk.nc{display:none}body.wrap pre.out{white-space:pre-wrap;overflow-wrap:anywhere}.ml{cursor:pointer}.ml:hover{text-decoration:underline dotted;color:var(--fg)}pre.out a.vw{color:var(--link);text-decoration:underline dotted}.pbsum{font-size:15.5px;color:var(--fg2);margin:0 0 4px!important}.pflow{display:flex;align-items:stretch;gap:0;overflow-x:auto;padding-bottom:2px}.pnode{flex:1 1 0;min-width:150px;border:1px solid var(--line2);border-radius:10px;background:var(--panel);padding:9px 11px}.pnode b{display:block;color:var(--fg);font-size:14px}.pnode .pw{font-size:12.5px;color:var(--dim);margin:2px 0 7px;line-height:1.4}.pnode.hit{border-color:#7a6420}.pf{display:flex;gap:6px;align-items:center;font:11.5px 'JetBrains Mono',monospace;color:var(--fg2);margin:2px 0;overflow-wrap:anywhere}.pf b{margin-left:auto;color:var(--hitfg);font-weight:400;display:inline}.pf.pn,.pf .pn{color:var(--dim2)}.pf a{color:var(--link)}.pflow i.d,.pcap i.d{width:8px;height:8px;border-radius:50%;background:#3f7a52;display:inline-block;flex:none}.pflow i.d.no,.pcap i.d.no{background:#3a414c}.parr{align-self:center;color:var(--dim2);padding:0 5px;font-size:18px}.pcap{font-size:12px;color:var(--dim)}.pcap b{color:var(--hitfg);font-weight:400}.sgrp{margin:0 0 6px}.sgh{display:flex;gap:10px;align-items:baseline;margin:4px 0;cursor:default}details.sgrp>summary{cursor:pointer;list-style:none}details.sgrp>summary::before{content:'▸ ';color:var(--dim2)}details.sgrp[open]>summary::before{content:'▾ '}.sgt{font-weight:600;color:var(--fg)}.sgc{font:11.5px 'JetBrains Mono',monospace;color:var(--dim2)}.sgr{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(0,.7fr);border-top:1px solid var(--line);font-size:13.5px}.sgr>div{padding:6px 9px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.sgr .sh{font:11px 'JetBrains Mono',monospace;color:var(--dim2);letter-spacing:.05em;padding:3px 9px}.sgr .seen{background:#1c1a12}.sn{font:11px 'JetBrains Mono',monospace;color:var(--hitfg);border:1px solid #7a6420;border-radius:8px;padding:0 6px;margin-left:6px;white-space:nowrap}.mb{font-family:'IBM Plex Sans',system-ui,sans-serif;position:absolute;border:1px solid var(--line2);border-radius:10px;background:#141a22;height:104px;box-sizing:border-box}.mb.me{box-shadow:0 0 0 2px #2c5a3c inset}.mb.out{border-style:dashed;background:#10151c}.mb:hover,.mb:focus-within{outline:2px solid #79b8ff;z-index:5}.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none;background:#3a414c}.dot.r{background:#3f7a52}.dot.f{background:#a8423c}.gt{border-bottom:1px dotted #8b98a5;cursor:help}#tbar .tbn{background:#13202f;border:1px solid #24405f;border-radius:6px;padding:1px 8px;color:var(--fg2)}#tbar .tbn a{color:var(--link)}.ewh{display:grid;grid-template-columns:minmax(120px,auto) auto 1fr;gap:2px 14px;font-size:12px}.ewh .z{color:var(--dim2)}pre.out a.ln{color:inherit;text-decoration:none;cursor:pointer}pre.out a.ln:hover{text-decoration:underline dotted;background:rgba(121,184,255,.10)}.qx{pointer-events:none}body.serve .qx{pointer-events:auto;cursor:pointer}body.serve .qx .dl{text-decoration:underline;fill:var(--link)}.tlr{margin:0 0 22px;border:1px solid var(--line);border-radius:8px;padding:10px 14px;background:var(--panel)}.tlr summary{cursor:pointer;color:var(--fg2);font-size:12.5px}.tlr+.tlr.fold{margin-top:-14px}.tlr.fold .blk{margin-top:8px}
+.cmd{color:var(--cmd);font-size:12px;overflow-wrap:anywhere}.cmd.approx{opacity:.85}.cmd .g{cursor:help}.itools{display:flex;flex-wrap:wrap;gap:4px 12px;padding:0 18px 10px;font-size:11.5px;color:var(--dim)}.itools a{color:var(--dim)}.itools a:hover{color:var(--fg)}.itools label{display:flex;gap:5px;align-items:center;cursor:pointer}body.hidenc .blk.nc{display:none}body.wrap pre.out{white-space:pre-wrap;overflow-wrap:anywhere}.ml{cursor:pointer}.ml:hover{text-decoration:underline dotted;color:var(--fg)}pre.out a.vw{color:var(--link);text-decoration:underline dotted}.pbsum{font-size:15.5px;color:var(--fg2);margin:0 0 4px!important}.pflow{display:flex;align-items:stretch;gap:0;overflow-x:auto;padding-bottom:2px}.pnode{flex:1 1 0;min-width:150px;border:1px solid var(--line2);border-radius:10px;background:var(--panel);padding:9px 11px}.pnode b{display:block;color:var(--fg);font-size:14px}.pnode .pw{font-size:12.5px;color:var(--dim);margin:2px 0 7px;line-height:1.4}.pnode.hit{border-color:#7a6420}.pf{display:flex;gap:6px;align-items:center;font:11.5px 'JetBrains Mono',monospace;color:var(--fg2);margin:2px 0;overflow-wrap:anywhere}.pf b{margin-left:auto;color:var(--hitfg);font-weight:400;display:inline}.pf.pn,.pf .pn{color:var(--dim2)}.pf a{color:var(--link)}.pflow i.d,.pcap i.d{width:8px;height:8px;border-radius:50%;background:#3f7a52;display:inline-block;flex:none}.pflow i.d.no,.pcap i.d.no{background:#3a414c}.parr{align-self:center;color:var(--dim2);padding:0 5px;font-size:18px}.pcap{font-size:12px;color:var(--dim)}.pcap b{color:var(--hitfg);font-weight:400}.sgrp{margin:0 0 6px}.sgh{display:flex;gap:10px;align-items:baseline;margin:4px 0;cursor:default}details.sgrp>summary{cursor:pointer;list-style:none}details.sgrp>summary::before{content:'▸ ';color:var(--dim2)}details.sgrp[open]>summary::before{content:'▾ '}.sgt{font-weight:600;color:var(--fg)}.sgc{font:11.5px 'JetBrains Mono',monospace;color:var(--dim2)}.sgr{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(0,.7fr);border-top:1px solid var(--line);font-size:13.5px}.sgr>div{padding:6px 9px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.sgr .sh{font:11px 'JetBrains Mono',monospace;color:var(--dim2);letter-spacing:.05em;padding:3px 9px}.sgr .seen{background:#1c1a12}.sn{font:11px 'JetBrains Mono',monospace;color:var(--hitfg);border:1px solid #7a6420;border-radius:8px;padding:0 6px;margin-left:6px;white-space:nowrap}.lmapw{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:6px 0}.mb{font-family:'IBM Plex Sans',system-ui,sans-serif;position:absolute;border:1px solid var(--line2);border-radius:10px;background:#141a22;height:104px;box-sizing:border-box}.mb.me{box-shadow:0 0 0 2px #2c5a3c inset}.mb.out{border-style:dashed;background:#10151c}.mb:hover,.mb:focus-within{outline:2px solid #79b8ff;z-index:5}.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none;background:#3a414c}.dot.r{background:#3f7a52}.dot.f{background:#a8423c}.mtip{display:none;position:absolute;left:0;top:108px;width:260px;background:#1f2630;border:1px solid var(--line2);border-radius:8px;padding:8px 10px;font-size:12px;color:var(--fg2);z-index:6;line-height:1.5}.lmapi{border-top:1px solid var(--line);margin:6px 14px 0;padding:8px 4px 4px;min-height:66px;font:12.5px/1.55 'IBM Plex Sans',system-ui,sans-serif;color:var(--fg2);display:flex;flex-wrap:wrap;gap:2px 18px;align-items:baseline}.lmapi>b{color:var(--fg);font-size:13.5px}.lmapi a{color:var(--link)}.lmapi .mt{display:inline}.lmapi .mt span{margin-right:10px}.lmapi .mt i{font-style:normal;color:var(--dim)}.lmapi .mt i.f{color:#ff6b84}.mtip a{color:var(--link)}.mtip .mt{font:11px 'JetBrains Mono',monospace;display:flex;flex-direction:column;margin:3px 0}.mtip .mt i{font-style:normal;color:var(--dim)}.mtip .mt i.f{color:#ff8a80}.gt{border-bottom:1px dotted #8b98a5;cursor:help}#tbar .tbn{background:#13202f;border:1px solid #24405f;border-radius:6px;padding:1px 8px;color:var(--fg2)}#tbar .tbn a{color:var(--link)}.ewh{display:grid;grid-template-columns:minmax(120px,auto) auto 1fr;gap:2px 14px;font-size:12px}.ewh .z{color:var(--dim2)}pre.out a.ln{color:inherit;text-decoration:none;cursor:pointer}pre.out a.ln:hover{text-decoration:underline dotted;background:rgba(121,184,255,.10)}.qx{pointer-events:none}body.serve .qx{pointer-events:auto;cursor:pointer}body.serve .qx .dl{text-decoration:underline;fill:var(--link)}.tlr{margin:0 0 22px;border:1px solid var(--line);border-radius:8px;padding:10px 14px;background:var(--panel)}.tlr summary{cursor:pointer;color:var(--fg2);font-size:12.5px}.tlr+.tlr.fold{margin-top:-14px}.tlr.fold .blk{margin-top:8px}
 
 
 .cp.mini{background:none;border:0;color:var(--dim2);cursor:pointer;font:inherit;font-size:11px;padding:0 4px}.cp.mini:hover{color:var(--fg)}.tin{width:128px;background:var(--bg);border:1px solid var(--line2);border-radius:4px;color:var(--fg);font:inherit;font-size:12px;padding:2px 6px}.vh .tin{width:110px}.rid{color:inherit;text-decoration:underline dotted;cursor:pointer}.bh .act .pl{text-decoration:none}
@@ -10005,7 +14924,7 @@ mark{background:var(--hit);color:var(--hitfg)}
 .tbar{display:flex;align-items:center;gap:8px 8px;padding:10px 22px;border-bottom:1px solid var(--line);font-size:12.5px;flex-wrap:wrap;width:100%}
 .idx .cmp{margin-top:14px;padding-top:10px;border-top:1px solid var(--line)}.idx .cmp div{padding:2px 18px 6px;color:var(--dim);font-size:11.5px}.idx .cmp code{display:block;color:var(--cmd);font-size:11.5px;overflow-wrap:anywhere}
 .blk.quiet{margin-top:6px;margin-bottom:6px}.blk.quiet .bh{cursor:pointer}.blk.quiet .bh .t{color:var(--dim);font-weight:400}
-.blk.quiet .qn{color:var(--dim2);font-size:12px;margin-left:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.blk.quiet .qn{color:var(--dim2);font-size:12px;margin-left:12px;overflow:hidden;min-width:0;flex:1;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;white-space:normal;line-height:1.4}
 .blk.quiet:not(.open) .cmd,.blk.quiet:not(.open) div.nc,.blk.quiet:not(.open) .act{display:none}.blk.fold:not(.open)>*:not(.bh){display:none}.blk.fold .bh .t::before{content:"▸ ";color:var(--cmd)}.blk.fold:not(.open) .bh .t{color:var(--fg2)}
 .ftag{flex:none;margin-left:12px;padding:0 8px;border:1px solid var(--cmd);border-radius:999px;color:var(--cmd);font-size:11px;line-height:17px;white-space:nowrap}.blk.fold.open .ftag{display:none}.blk.fold.open .bh .t::before{content:"▾ "}.blk.quiet.open .qn{display:none}
 .sec.na{margin-top:14px}.sec.na .sh{border-bottom:0;padding-bottom:0}.sec.na .sh .t{color:var(--dim);font-size:13px;font-weight:400}
@@ -10034,6 +14953,8 @@ body[data-tab=search] .top label.qs{visibility:hidden}
 .chip .dot{width:8px;height:8px;border-radius:2px;margin-right:5px}.chip .cn{font-style:normal;color:var(--dim2);margin-left:3px}.chip[aria-pressed=true] .cn{color:#444}
 .tsel{background:var(--bg);border:1px solid var(--line2);border-radius:14px;color:var(--fg2);font:inherit;font-size:12.5px;height:28px;padding:0 8px;width:auto;max-width:190px}
 .tsum{display:flex;flex-wrap:wrap;gap:4px 8px;padding:6px 22px;border-bottom:1px solid var(--line);font:12px 'JetBrains Mono',monospace;color:var(--dim);width:100%}.tsum a{color:var(--link)}.tsum .tsrc{margin-left:auto;color:var(--dim2)}
+.tsum .txl{flex-basis:100%;display:flex;flex-wrap:wrap;gap:4px 6px;align-items:center}.tsum .txk{color:var(--dim2);font-size:11px;letter-spacing:.08em;margin-right:4px}.tsum .ldx{border:1px solid var(--line2);border-radius:6px;padding:0 8px}.tsum .ldx em{font-style:normal;color:var(--dim)}.tsum .txl .gp{color:var(--dim2);margin-left:4px}
+.tdh .vw+.tdx{margin-left:12px}
 .tsum .tbn{background:#13202f;border:1px solid #24405f;border-radius:6px;padding:0 8px;color:var(--fg2)}
 .tcols{position:relative;display:flex;width:100%;height:calc(100vh - 50px - 52px)}
 .tm{flex:1;min-width:0;overflow:auto;font:12px 'JetBrains Mono',monospace}
@@ -10072,6 +14993,8 @@ body[data-tab=search] .top label.qs{visibility:hidden}
 
 .lc .gp{color:var(--dim);font-size:12px}
 .lc code{font:12.5px "JetBrains Mono",ui-monospace,monospace;background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 4px;color:#e3e9f0}.lc code.has{border-color:#2f5b3f}
+table.kt{border-collapse:collapse;width:100%;font-size:13.5px}table.kt th{text-align:left;color:var(--dim);font-weight:400;font-size:12px;border-bottom:1px solid var(--line2);padding:5px 10px}
+table.kt td{border-bottom:1px solid var(--line);padding:6px 10px;vertical-align:top}table.kt td:first-child{width:42%}
 .fills{font-size:12px;color:var(--dim);padding:6px 10px;border:1px dashed var(--line2);border-radius:6px}.fill{color:var(--cmd);border-bottom:1px dotted var(--cmd)}
 .kn{display:inline-block;margin-left:8px;padding:0 6px;border-radius:8px;border:1px solid #7a6420;background:#2b2410;color:var(--hitfg);font:11px/16px "JetBrains Mono",ui-monospace,monospace;cursor:pointer;vertical-align:1px}
 .sr{padding:8px 10px;border:1px solid var(--line);border-radius:6px;display:flex;flex-direction:column;gap:3px}.sr.flash{outline:2px solid var(--hitfg)}#vb .vmore{padding:6px 12px;color:var(--dim);font-size:12px;border-top:1px dashed var(--line);border-bottom:1px dashed var(--line);margin:4px 0}#vb .vmore a{color:var(--link,#79c0ff)}.hl.tlhit{background:var(--hit,rgba(252,238,10,.16));outline:1px solid var(--hitfg)}.tlmsg{color:var(--hitfg);font-size:12px;margin:2px 0 4px}
@@ -10125,10 +15048,10 @@ body.dragging,body.dragging *{cursor:col-resize!important;user-select:none!impor
 .sbox.folded .quick,.sbox.folded .sopts{display:none}
 body[data-tab=search].sfold .facts,body[data-tab=search].sfold .tiles{display:none}
 
-.tiles,.vtw,.ncsum,.idx .m2{display:none}
+.vtw,.ncsum,.idx .m2{display:none}
 .idx .ncd{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--dim2);margin-right:7px;vertical-align:middle}
-html[data-layout=clean] .facts{display:none}
-html[data-layout=clean] .tiles{display:flex;flex-wrap:wrap;gap:10px;padding:12px 22px;border-bottom:1px solid var(--line)}
+.facts{display:none}body:not([data-tab=report]) .tiles{display:none}
+.tiles{display:flex;flex-wrap:wrap;gap:10px;padding:12px 22px;border-bottom:1px solid var(--line)}
 .tile{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 14px 6px;min-width:96px;max-width:360px}
 .tile .k{font:10.5px/1.5 "IBM Plex Sans",system-ui,sans-serif;letter-spacing:.07em;text-transform:uppercase;color:var(--dim2)}
 .tile .v{font:600 14px/1.45 "IBM Plex Sans",system-ui,sans-serif;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -10195,13 +15118,19 @@ html[data-layout=clean] .blk.half pre.out,html[data-layout=clean] .blk.half .vtw
 .notes .nn{border-bottom:1px solid var(--line);padding:8px 0}.notes .nt{display:flex;gap:8px;align-items:baseline}.notes .ntag{font:11px 'JetBrains Mono',monospace;color:var(--dim2);border:1px solid var(--line2);border-radius:8px;padding:0 6px}
 .notes .ngo{color:var(--link);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}.notes .nrm{background:none;border:0;color:var(--dim2);cursor:pointer}.notes .nrm:hover{color:var(--fg)}
 .notes pre.out{margin:6px 0;max-height:150px;overflow:auto;font-size:11.5px}.notes .ncm{width:100%;box-sizing:border-box;background:var(--bg);color:var(--fg2);border:1px solid var(--line2);border-radius:6px;font:inherit;padding:4px 6px;resize:vertical}
-button.pin{background:none;border:0;color:var(--dim);cursor:pointer;font:inherit;font-size:12px;padding:0 4px}button.pin:hover{color:var(--link)}button.pin.mini{font-size:11px;margin-left:6px;border:1px solid var(--line2);border-radius:8px;padding:0 6px}.hd{display:inline-flex;align-items:flex-end;gap:1px;height:13px;width:83px;margin-right:7px;vertical-align:-1px;border-bottom:1px solid var(--line2)}.hd i{flex:1 1 0;min-height:0;background:var(--cmd);opacity:.8;border-radius:1px 1px 0 0}.tsub{color:var(--dim)}.tr.kid{background:rgba(121,184,255,.04)}.tr.par{border-bottom-color:var(--line2)}.karr{font-style:normal;color:var(--dim2);margin-right:5px}.sbad{font-weight:500;color:var(--hitfg)}.sfl{display:flex;flex-direction:column;gap:4px;padding:2px 0 6px}.sf{display:grid;grid-template-columns:auto 1fr;gap:2px 8px;align-items:baseline;font:12px/1.5 'JetBrains Mono',monospace}.sf .hn{margin:0}.sf .sft{overflow-wrap:anywhere}.sf .sfi{grid-column:2;font-size:11px}
+button.pin{background:none;border:0;color:var(--dim);cursor:pointer;font:inherit;font-size:12px;padding:0 4px}button.pin:hover{color:var(--link)}button.pin.mini{font-size:11px;margin-left:6px;border:1px solid var(--line2);border-radius:8px;padding:0 6px}.hd{display:inline-flex;align-items:flex-end;gap:1px;height:13px;width:83px;margin-right:7px;vertical-align:-1px;border-bottom:1px solid var(--line2)}.hd i{flex:1 1 0;min-height:0;background:var(--cmd);opacity:.8;border-radius:1px 1px 0 0}.tsub{color:var(--dim)}.tr.kid{background:rgba(121,184,255,.04)}.tr.par{border-bottom-color:var(--line2)}.karr{font-style:normal;color:var(--dim2);margin-right:5px}.sbad{font-weight:500;color:var(--hitfg)}.sfl{display:flex;flex-direction:column;gap:4px;padding:2px 0 6px}.sf{display:grid;grid-template-columns:auto 1fr;gap:2px 8px;align-items:baseline;font:12px/1.5 'JetBrains Mono',monospace}.sf .hn{margin:0}.sf .sft{overflow-wrap:anywhere}.sf .sfi{grid-column:2;font-size:11px}.kcs{display:inline-flex;flex-wrap:wrap;align-items:stretch;max-width:100%;margin-left:6px;border:1px solid var(--line2);border-radius:8px;font:11px/16px 'JetBrains Mono',monospace;vertical-align:middle;overflow:hidden}.kcs a.kc{color:var(--link);padding:0 6px;border-left:1px solid var(--line2);text-decoration:none;font-variant-numeric:tabular-nums}.kcs a.kc:hover{background:rgba(121,184,255,.12);text-decoration:none}
 #notesl.flash{color:var(--hitfg)!important}
 .kbov{display:none;position:fixed;left:50%;top:80px;bottom:auto;height:auto;max-height:80vh;overflow:auto;transform:translateX(-50%);width:min(860px,92vw);z-index:50;background:#0f141b;border:1px solid var(--line2);border-radius:10px;box-shadow:0 20px 50px rgba(0,0,0,.5);padding:14px 18px;font-size:13px}
 .kbov.on{display:block}.kbov .kh{display:flex;align-items:center;margin-bottom:8px}.kbov .kg{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px 24px}
 .kbov .kr{display:grid;grid-template-columns:110px 1fr;gap:8px;padding:3px 0;color:var(--fg2);align-items:start}.kbov kbd{font:12px 'JetBrains Mono',monospace;color:var(--fg);background:var(--panel);border:1px solid var(--line2);border-radius:5px;padding:0 6px;justify-self:start;align-self:start;line-height:1.6;height:auto}
 .lstrip{display:none;width:30px;flex:none;position:sticky;top:48px;flex-direction:column;align-items:center;gap:6px;border-right:1px solid var(--line);padding-top:8px;min-height:60vh}
 .lstrip button{writing-mode:vertical-rl;background:none;border:0;color:#e6c84a;font:10px 'JetBrains Mono',monospace;letter-spacing:.1em;padding:8px 0;cursor:pointer}.lstrip button:hover{color:var(--fg)}@media(max-width:820px){.lstrip{display:none!important}.lc{padding-left:16px;padding-right:16px}}
+
+.mb.lit-bad{border-color:#ff3b5c!important;box-shadow:0 0 0 1px #ff3b5c,0 0 22px rgba(255,59,92,.35);background:#1b0b12}.mb.lit-warn{border-color:#ffb020!important;box-shadow:0 0 14px rgba(255,176,32,.25);background:#1a140a}
+.mb.lit-bad b{color:#ff6b84}.mb.lit-warn b{color:#ffc65c}
+.mtip .mw{font-size:12px}.mtip .mw.bad{color:#ff6b84}.mtip .mw.warn{color:#ffc65c}
+.hmore{border:1px solid var(--line2);border-radius:6px}.hmore>summary{cursor:pointer;display:flex;gap:12px;align-items:baseline;padding:8px 14px;list-style:none}.hmore>summary::-webkit-details-marker{display:none}.hmore>summary span{color:var(--dim);font:13px "IBM Plex Sans",system-ui,sans-serif}.hmore[open]{padding:0 14px 14px;display:flex;flex-direction:column;gap:14px}.hmore[open]>summary{padding-left:0}.sysdoc{flex:1;min-width:0}#pane-report[data-rv=sys]>.rail{display:none}.sysw{padding:20px 34px 90px;display:flex;flex-direction:column;gap:14px;max-width:1700px}.sysh{display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}.sysh .ti{font-size:21px;font-weight:700}.sysum{display:flex;flex-wrap:wrap;gap:8px;font:13px 'IBM Plex Sans',system-ui,sans-serif;color:var(--dim)}.sysum span{border:1px solid var(--line2);padding:4px 12px;background:var(--panel)}.sysum b{color:var(--fg);font:700 14px 'JetBrains Mono',monospace;margin-right:6px}.sysum .bad{border-color:#ff3b5c}.sysum .bad b{color:#ff6b84}.sysnav{display:flex;flex-wrap:wrap;gap:6px;position:sticky;top:86px;background:var(--bg);padding:8px 0;z-index:3;border-bottom:1px solid var(--line)}.sysnav a{border:1px solid var(--line2);padding:2px 10px;color:var(--fg2);text-decoration:none;font-size:12px}.sysnav a:hover{border-color:var(--link);color:var(--fg)}.sysnav a i{color:var(--dim2);font-style:normal}.syss{display:flex;flex-direction:column;gap:12px;padding-top:6px}.syss h3{margin:10px 0 0;font:700 14px 'JetBrains Mono',monospace;color:#e6c84a;letter-spacing:.06em;text-transform:uppercase;border-bottom:1px solid var(--line);padding-bottom:4px}.sysb .act a{color:var(--link);font-size:12px;margin-left:10px}.sysb.nc .t{color:var(--dim);font-weight:400}.sysnone{color:var(--dim2);font-size:12.5px;padding:2px 0 0 2px}.lps .pflow{margin-top:6px;display:flex;flex-wrap:nowrap;gap:4px;align-items:stretch;overflow:visible}.lps .pflow .pnode{flex:1 1 0;min-width:0;width:auto;padding:7px 8px}.lps .pflow .pnode b{font-size:12.5px}.lps .pflow .parr{align-self:center;flex:none}.lps .pbsum{font:15px/1.55 'IBM Plex Sans',system-ui,sans-serif!important;color:#d3dce6}.lps .pnode{cursor:pointer}.lps .pnode .pf{display:none}.lps .pnode.open .pf{display:flex}.lps .pnode .pw{font-size:12px}.lps .pcap{display:none}.lps .pbsum{margin:0!important}.lps .sgr.sgseen{margin-top:2px}.pbrest>h5:first-child{margin-top:0}details.sr.kx{display:block;padding:0;gap:0;border-radius:4px}details.sr.kx>summary{display:grid;grid-template-columns:10px auto minmax(0,auto) minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:6px 10px;cursor:pointer;list-style:none}details.sr.kx.cat>summary{grid-template-columns:10px minmax(0,auto) minmax(0,1fr)}details.sr.kx>summary::-webkit-details-marker{display:none}details.sr.kx>summary:hover{background:#101820}details.sr.kx>summary code{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}details.sr.kx[open]>summary code{white-space:normal;color:#ffd97a}details.sr.kx[open]{border-color:var(--line2)}details.more>summary b{color:var(--fg)}@media(max-width:900px){details.sr.kx>summary{grid-template-columns:10px auto minmax(0,1fr)}}
+.lps{border:1px solid var(--line);background:var(--panel);padding:12px 14px;min-width:0}.lps>.lbl{padding:0 0 6px;color:#e6c84a}.lprun{background:none;border:1px solid var(--line2);border-radius:4px;color:#ffe81a;cursor:pointer;font:11px 'JetBrains Mono',monospace;padding:1px 8px}.lprun:hover{border-color:#ffe81a}.dot.w{background:#ffb020}
 .how{margin-top:4px}.how summary{cursor:pointer;color:var(--dim);font:12px "IBM Plex Sans",system-ui,sans-serif}.how summary:hover{color:var(--fg)}
 
 .iss .ijbox{border:1px solid var(--line2);border-radius:8px;background:var(--panel)}
@@ -10216,15 +15145,40 @@ button.pin{background:none;border:0;color:var(--dim);cursor:pointer;font:inherit
 .ijt{width:300px;flex:none;font-weight:700;color:var(--fg)}
 .ijv{flex:1;min-width:0;color:var(--fg2);overflow-wrap:anywhere}
 .ijclear>summary .ijv{color:var(--dim2)}
-.ijl,.ijl:visited{color:var(--link);white-space:nowrap;font-size:12.5px;text-decoration:none}.ijl:hover{text-decoration:underline}
-.ijna{color:var(--dim2);font-size:12px;white-space:nowrap}
+.ijl,.ijl:visited{color:var(--link);white-space:nowrap;font-size:12.5px;text-decoration:none}.ijf{color:var(--link);text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px;cursor:pointer}.ijf:hover{text-decoration-style:solid}.ijl:hover{text-decoration:underline}
+.ijna{color:var(--dim2);font-size:12px;flex:1;min-width:0;overflow-wrap:anywhere}
 .ijd{padding:2px 14px 14px 38px}.ijd pre.out{margin:0}
 .ijclear .ijd{padding-left:24px}.ijclear .ijd .ijr{border-bottom:0}
 .ijlim{color:var(--dim2);font:12px 'JetBrains Mono',monospace;padding-top:6px}
-.isf{color:#ff9a90}.isc{color:#f1c96b}.isk{color:#8fd4a6}
+.isf{color:#ff9a90}.isc{color:#f1c96b}.isk{color:#8fd4a6}.isw{color:#8ec5ff}.isn{color:#ffb547}
 @media(max-width:900px){.ijt{width:auto}.ijs{width:auto}.ijr>summary{flex-wrap:wrap;row-gap:2px}.ijr>summary .ijv{flex:1 1 100%;padding-left:24px}.ijhead{flex-wrap:wrap;row-gap:2px}.ijhead .r{margin-left:0}.ijd{padding-left:14px}}
 
+.sbox{padding:10px 22px 8px}.sform .in{height:36px}.sform select,.sform .btn{height:36px}.sform .btn2{height:30px}
+.qk{position:relative;display:inline-flex}.qkm{position:absolute;top:36px;left:0;z-index:6;display:flex;flex-direction:column;gap:1px;min-width:180px;padding:6px;background:var(--bar);border:1px solid var(--line2);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45)}.qkm[hidden]{display:none}
+.qkm .chip{height:26px;text-align:left;border:0;border-radius:5px;padding:0 10px;font-size:12.5px}.qkm .chip:hover{background:var(--sel)}.qkm .chip[data-home]{color:var(--hitfg);border-bottom:1px solid var(--line);border-radius:5px 5px 0 0;margin-bottom:3px}
+#sother a{color:var(--link);text-decoration:none}#sother a:hover{text-decoration:underline}
+.mbar{display:flex;gap:18px;align-items:center;font-size:12px;color:var(--dim);flex-wrap:wrap}.mbar a{color:var(--dim);text-decoration:none;margin-left:8px}.mbar>a{margin-left:0}.mbar a.on{color:var(--fg);text-decoration:underline}.mbar a:hover{color:var(--fg)}
+.mlist{font-size:12.5px}
+.mrow{display:grid;grid-template-columns:118px 70px minmax(0,1fr) minmax(70px,190px) 118px 48px;gap:12px;align-items:baseline;padding:3px 8px;border-bottom:1px solid var(--line);cursor:pointer}
+.mrow:hover,.mrow.op{background:var(--sel)}.mrow.mhd,.krow.mhd{cursor:default;color:var(--dim2);font-size:10.5px;letter-spacing:.08em;position:sticky;top:-12px;background:var(--bg);z-index:1}
+.mrow .mls,.mrow .mf,.krow .mls{color:var(--dim);white-space:nowrap;font-variant-numeric:tabular-nums}.mrow .mn,.krow .mn{text-align:right;color:var(--fg);white-space:nowrap;font-variant-numeric:tabular-nums}
+.mrow .mt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg2);min-width:0}.mrow.op .mt{white-space:normal;overflow-wrap:anywhere;color:var(--fg)}.mrow .mt .tw{display:inline-block;width:14px;color:var(--dim2)}
+.mrow .mt .hn{margin-left:8px;color:var(--dim);font-size:11px}.mrow .mg{color:var(--dim2);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mrow .mmu{background:none;border:0;color:var(--dim2);font:inherit;font-size:11px;cursor:pointer;opacity:0;padding:0;text-align:right}.mrow:hover .mmu,.mrow .mmu:focus,.mrow.muted .mmu{opacity:1}.mrow .mmu:hover{color:var(--fg)}
+.mrow.muted .mls,.mrow.muted .mn,.mrow.muted .mt,.mrow.muted .mg,.mrow.muted .mf{opacity:.45}
+.msp{display:inline-flex;align-items:flex-end;gap:1px;height:11px;margin:0 8px 0 0;vertical-align:-1px}.msp i{display:block;width:3px;background:var(--dim2)}
+.mlines{background:var(--panel);border:1px solid var(--line);border-top:0;border-radius:0 0 6px 6px;padding:4px 0 6px;margin:0 0 8px}.mlines[hidden]{display:none}
+.mlines .mhd2{color:var(--dim);font-size:11.5px;padding:3px 12px}.mlines .mhd2 b{color:var(--fg2);font-weight:600}.mlines .mhd2 a{color:var(--link);text-decoration:none}
+.mlines .grp .gl{border:0;border-radius:0;padding:0;background:none}
+.mmore{padding:6px 8px;font-size:12px;color:var(--dim)}.mmore a{color:var(--link);text-decoration:none}
+.kbox{font-size:12.5px}.krow{display:grid;grid-template-columns:118px 70px minmax(0,1fr) minmax(90px,auto);gap:12px;align-items:baseline;padding:5px 8px;border-bottom:1px solid var(--line);cursor:pointer}.krow:hover{background:var(--sel)}
+.krow .kt{min-width:0}.krow .kt b{display:block;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.krow .kt>span{display:block;color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.krow .kx{display:flex;gap:8px;align-items:baseline;white-space:nowrap;font-size:11.5px;color:var(--dim)}.krow .kx a{color:var(--link);text-decoration:none}.krow .kx a:hover{text-decoration:underline}
+.krow .ksrc{margin-left:8px;padding:0 6px;border:1px solid var(--line2);border-radius:8px;color:var(--dim);font-size:10.5px;font-weight:400}
+@media (max-width:1100px){.mrow{grid-template-columns:118px 64px minmax(0,1fr) 48px}.mrow .mg,.mrow .mf,.mrow.mhd span:nth-child(4),.mrow.mhd span:nth-child(5){display:none}.krow{grid-template-columns:118px 64px minmax(0,1fr)}.krow .kx,.krow.mhd span:nth-child(4){display:none}}
+
 #pane-report[data-rv=orig] [data-rvv=own],#pane-report[data-rv=own] [data-rvv=orig]{display:none!important}
+#pane-report[data-rv=sys] [data-rvv=own],#pane-report[data-rv=sys] [data-rvv=orig],#pane-report:not([data-rv=sys]) [data-rvv=sys]{display:none!important}
 .rvsw{position:sticky;top:50px;z-index:4;background:var(--bg);padding:6px 0;margin-bottom:-12px;border-bottom:1px solid var(--line2);display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px 14px}
 .rvbs{display:flex;border:1px solid #e6c84a;width:max-content;max-width:100%;flex:none}
 .rvb{font-family:inherit;font-weight:700;font-size:11px;line-height:1;letter-spacing:.1em;padding:5px 12px;background:transparent;color:#e6c84a;border:0;cursor:pointer}
@@ -10232,6 +15186,9 @@ button.pin{background:none;border:0;color:var(--dim);cursor:pointer;font:inherit
 .rvb:focus-visible{outline:2px solid var(--link);outline-offset:2px}
 .rvcap{color:var(--dim);font-size:11.5px;display:flex;gap:16px;flex-wrap:wrap;flex:1;min-width:0}.rvcap b{color:var(--fg2);font-weight:500}.rvcap .r{margin-left:auto}
 .rvno{border:1px solid #e6c84a;border-radius:6px;padding:16px 18px;display:flex;flex-direction:column;gap:10px;color:var(--fg2);max-width:1100px}
+.rv620{border:1px solid #e6c84a;border-radius:6px;padding:9px 14px;color:var(--fg2);font-size:12.5px;line-height:1.55;max-width:1100px;align-self:flex-start}
+.rv620 b{color:#e6c84a}.rv620 .rvb2{padding:0 6px;font-size:11px;display:inline}
+#around .a6hit,#around .a6fb,#around .a6dim{padding:2px 0;overflow-wrap:anywhere}#around .a6none{padding:2px 0 4px;color:#e6c84a;overflow-wrap:anywhere}
 .rvt{color:#e6c84a;font-size:15px;font-weight:700}
 .rvb2{font-family:inherit;font-weight:700;font-size:13px;line-height:1;letter-spacing:.1em;padding:9px 20px;background:transparent;color:#e6c84a;border:2px solid #e6c84a;cursor:pointer}
 .osec .sh .t,.osec .sh{text-transform:none!important;letter-spacing:normal!important}
@@ -10244,16 +15201,44 @@ a.ofile{color:inherit}
 .ohead{color:var(--fg2);white-space:pre-wrap}
 .onote{color:#e6c84a;font-size:12px;border-left:2px solid #e6c84a;padding:2px 10px;margin-top:4px}
 
+.grp .gl a.tkd{position:relative;padding-right:112px}
+.grp .gl a .ltk{position:absolute;right:10px;top:1px;color:var(--link);font-size:11.5px;cursor:pointer;white-space:nowrap}
+.grp .gl a .ltk:hover{text-decoration:underline}
+.stk{margin:8px 0 0;font-size:12px;color:var(--fg2)}
+.stk a{color:var(--link);text-decoration:none}
+.stk a:hover{text-decoration:underline}
+
+.dtx{cursor:pointer}
+pre.out .dtx:hover,#vb .dtx:hover{background:var(--sel)}
+pre.out .dtx.op,#vb .dtx.op{color:var(--fg)}
+.dtxd{display:block;white-space:normal;overflow-wrap:anywhere;margin:2px 0 8px;padding:6px 14px 8px;border-left:2px solid var(--cmd);background:var(--panel);font-size:12px;line-height:1.6;color:var(--fg2);cursor:auto}
+#vb .dtxd{margin-left:76px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);white-space:normal;overflow-wrap:anywhere;padding:6px 14px 8px}
+#vb .dtxd span{white-space:normal}
+tr.dtxd{display:table-row}tr.dtxd>td{white-space:normal;padding:6px 14px 8px;border-left:2px solid var(--cmd);background:var(--panel);font-size:12px;line-height:1.6;text-align:left}
+.dtxd .dth{display:block;color:var(--hitfg);font-weight:700}
+.dtxd .dts{display:block;margin-top:6px}
+.dtxd .dts>b{display:block;color:var(--dim);font-size:10.5px;font-weight:400;letter-spacing:.12em}
+.dtxd .dtl{display:block}
+.dtxd .dtl.in{padding-left:14px;color:var(--dim)}
+.dtxd a.vw{color:var(--link);text-decoration:none;white-space:nowrap}
+.dtxd a.vw:hover{text-decoration:underline}
+.dtxd .dtk a.vw{margin-right:16px}
+
 .tltw{overflow-x:auto;max-width:100%}
 .tlt{border-collapse:separate;border-spacing:3px;width:100%;margin-top:8px;font-size:12.5px}
 @media(max-width:700px){.tlt td{min-width:40px}.tlt td.tll{max-width:140px}.tlg{grid-template-columns:120px 1fr}}
 .tlt th{font-weight:400;color:var(--dim);font-size:11.5px;text-align:center;padding:2px;white-space:nowrap;vertical-align:bottom}
-.tlt th .tday{background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:2px 4px;border-radius:3px}
+.tlt th .tday{background:none;border:0;color:inherit;font:inherit;cursor:pointer;padding:2px 4px;border-radius:3px;white-space:normal}
 .tlt th .tday:hover{color:var(--fg);text-decoration:underline}
 .tlt th .tday.on{color:var(--hitfg);font-weight:700}
-.tlcol{display:block;color:var(--hitfg);font-size:10px;font-weight:400}
-.tlt td{text-align:center;border-radius:4px;padding:4px;min-width:56px}
+.tlcol{display:block;color:var(--hitfg);font-size:10px;font-weight:400;white-space:nowrap}
+.tlt td{text-align:center;border-radius:4px;padding:4px;min-width:44px}
 .tlt td.tll{text-align:left;color:var(--fg2);white-space:nowrap;padding-left:0;min-width:0;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+
+.tlt td.tll .tln{display:grid;grid-template-columns:minmax(0,max-content)}
+.tlt td.tll .tln>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tltw.tlw .tlt td.tll{min-width:96px}
+.tlt td.tltot{min-width:56px}
 .tlt td.z{color:var(--line2)}
 .tlt td.mx{font-weight:700}
 .tlt td.tdc{cursor:pointer}
@@ -10265,7 +15250,7 @@ a.ofile{color:inherit}
 .tlq{margin:4px 0 0}
 .tlday{border-top:1px solid var(--line2);margin-top:10px;padding-top:8px}
 .tldh{display:flex;gap:12px;flex-wrap:wrap;align-items:baseline}.tldh b{color:var(--hitfg);font-size:12.5px;font-weight:700}
-.tlg{display:grid;grid-template-columns:230px 1fr;gap:4px 10px;margin-top:6px;align-items:end}
+.tlg{display:grid;grid-template-columns:clamp(150px,28%,230px) 1fr;gap:4px 10px;margin-top:6px;align-items:end}
 .tlx{display:grid;grid-template-columns:repeat(8,1fr);font-size:10.5px;color:var(--dim2)}
 .tll{font-size:11.5px;color:var(--fg2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tlc.hb{display:grid;grid-template-columns:repeat(24,1fr);height:30px;margin-top:12px;gap:2px;align-items:end;border-bottom:1px solid var(--line)}
@@ -10288,7 +15273,11 @@ _COUNT_LINE = re.compile(r"^(\s*[\d,]+\s{2})(.+)$")
 _HOUR_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d):\d\d\b")
 
 
-def _lines_html(lines, match=None, sigs=None, links=None, msgs=False, refs=None, pk=None, hours=False):
+_RECENT_TX = re.compile(r"\bpackage transaction (\d+): ")
+_TX_HOUR = re.compile(r"\b(\d{4}-\d\d-\d\d \d\d):\d\d\b")
+
+
+def _lines_html(lines, match=None, sigs=None, links=None, msgs=False, refs=None, pk=None, hours=False, dtx=None):
     """Output lines as HTML: a ? after a known error string; in serve mode a line that came from a file opens the
     viewer at the place it was found (counted lines: the newest one, with all the others listed by a search), and
     'file:123' references open the viewer."""
@@ -10297,6 +15286,13 @@ def _lines_html(lines, match=None, sigs=None, links=None, msgs=False, refs=None,
         lrx = re.compile(r"(?<![\w/.-])(%s):(\d+)\b" % "|".join(re.escape(esc(n)) for n in sorted(links, key=len, reverse=True)))
     out = []
     for i, l in enumerate(lines):
+        if dtx:                # a package transaction: the row opens what it ran and changed, under it (the page script holds the detail)
+            mt = _HIST_ROW.match(l) if dtx == "hist" else _RECENT_TX.search(l)
+            if mt:
+                hr = _TX_HOUR.search(l)
+                out.append(("<span class='dtx hl' data-tx='%s' data-h='%s' role='button' tabindex='0' title='click: what this transaction ran, its result and its packages'>%s"
+                            % (mt.group(1), hr.group(1) if hr else "", esc(l)), "dtx"))
+                continue
         k = match(l) if match else None
         r = refs[i] if refs and i < len(refs) else None
         mm = _MSG_LINE.match(l) if msgs else None
@@ -10335,8 +15331,64 @@ def _lines_html(lines, match=None, sigs=None, links=None, msgs=False, refs=None,
     s = []
     for i, (h, ispk) in enumerate(out):
         nl = "\n" if i < len(out) - 1 else ""
-        s.append(("<span class='pkl'>%s%s</span>" % (h, nl)) if ispk else h + nl)
+        s.append((h + nl + "</span>") if ispk == "dtx" else ("<span class='pkl'>%s%s</span>" % (h, nl)) if ispk else h + nl)
     return "".join(s)
+
+
+def dnf_tx_html(d, serve):
+    """One transaction's detail (dnf_detail) as the markup the page puts under its row: spans only, so it can sit inside
+    a block's output. File links only when served."""
+    def line(text, rel, n):
+        inner = text.startswith("  ")
+        lk = ""
+        if serve and rel:
+            lk = " <a href='#' class='vw' data-view='%s:%d' title='open %s here'>%s ›</a>" % (esc(rel), n or 1, esc(rel), ("line %s" % fmt_n(n)) if n else "open")
+        return "<span class='dtl%s'>%s%s</span>" % (" in" if inner else "", esc(text.strip() if inner else text), lk)
+    h = ["<span class='dth'>%s</span>" % esc(d["head"])]
+    for title, lines in d["secs"]:
+        h.append("<span class='dts'><b>%s</b>%s</span>" % (esc(title.upper()), "".join(line(*x) for x in lines)))
+    if serve and d["links"]:
+        h.append("<span class='dts dtk'><b>IN THE FILES</b>%s</span>" % "".join(
+            "<a href='#' class='vw' data-view='%s:%d'>%s ›</a>" % (esc(rel), n or 1, esc(label)) for label, rel, n in d["links"]))
+    return "".join(h)
+
+
+def dnf_page(t, ctx, serve):
+    """What the page needs to open a package transaction: {rel: the history file, ln: {its line: transaction id}, tx:
+    {transaction id: the detail's markup}}, for the newest DNF_TX_MAX transactions. {} when the report has no history."""
+    if t is None:
+        return {}
+    try:
+        res = dnf_transactions(t, ctx)
+        rows = sorted(res["rows"], key=lambda r: (r["when"], r["id"]), reverse=True)[:DNF_TX_MAX]
+        if not rows:
+            return {}
+        return {"rel": res["rel"] or "", "ln": dict((str(r["ln"]), r["id"]) for r in rows),
+                "tx": dict((str(r["id"]), dnf_tx_html(dnf_detail(r, res), serve)) for r in rows)}
+    except Exception:                        # an extra: never in the way of the report
+        return {}
+
+
+def _view_files(t, b):
+    """The files of the report a block read, for its 'view file' button: regular files only (no folder, no pattern, no
+    paired report), the ones really in the report first. A file at the top of the report (ps, df, installed-rpms) counts
+    when it is there; without the report at hand only names with a folder are taken."""
+    vsrc = [x for x in b["src"] if not x.endswith("/") and not x.startswith("@") and "*" not in x]
+    if t is None:
+        return [x for x in vsrc if "/" in x]
+    return [x for x in vsrc if os.path.isfile(os.path.join(t.root, x))]       # a name that is not a file of this report gives no button: it would open nothing
+
+
+def _view_target(t, b, vsrc):
+    """(file, line) the 'view file' button opens: the file and line of the block's first output row that has a place in
+    a file (so the button opens what the top row shows, also when the block read several files), else the first file
+    the block read, at the line its output starts."""
+    for r in (b.get("refs") or []):
+        if isinstance(r, (list, tuple)) and r and isinstance(r[0], str):
+            rel, sep, ln = r[0].rpartition(":")
+            if sep and ln.isdigit() and rel and not rel.startswith("@") and (t is None or os.path.isfile(os.path.join(t.root, rel))):
+                return rel, max(1, int(ln))
+    return vsrc[0], _first_line_no(t, vsrc[0], b)
 
 
 def _first_line_no(t, rel, b):
@@ -10378,15 +15430,18 @@ def _out_html(b, limit=25, match=None, sigs=None, serve=False):
         k = match(b["lines"][0]) if match else None
         chip = "" if k is None else "<button type='button' class='kn' data-sig='%d' title='known error string'>?</button>" % k
         return "<div class='nc'>%s:</div><div class='err'>%s%s</div>" % (esc(b["note"]), "<br>".join(esc(x) for x in b["lines"]), chip)
+    if len(b["lines"]) - limit < CUT_MIN:      # fewer than CUT_MIN lines below the cut: show the whole block
+        limit = len(b["lines"])
     first, rest = b["lines"][:limit], b["lines"][limit:]
     links = dict((x.split("/")[-1], x) for x in b["src"] if "/" in x and not x.endswith("/")) if serve else None
     msgs = serve and bool(re.search(r"by text|most common error text|by process and text", b["title"]))
     refs = (b.get("refs") or []) if serve else []
     pk = b.get("pk") or []
     hrs = bool(b.get("hours"))
-    h = "<pre class='out'>%s</pre>" % _lines_html(first, match, sigs, links, msgs, refs[:limit], pk[:limit], hrs)
+    dtx = b.get("dtx")
+    h = "<pre class='out'>%s</pre>" % _lines_html(first, match, sigs, links, msgs, refs[:limit], pk[:limit], hrs, dtx)
     if rest:
-        h += "<details><summary>+ %s more lines</summary><pre class='out'>%s</pre></details>" % (fmt_n(len(rest)), _lines_html(rest[:3000], match, sigs, links, msgs, refs[limit:limit + 3000], pk[limit:limit + 3000], hrs))
+        h += "<details><summary>+ %s more lines</summary><pre class='out'>%s</pre></details>" % (fmt_n(len(rest)), _lines_html(rest[:3000], match, sigs, links, msgs, refs[limit:limit + 3000], pk[limit:limit + 3000], hrs, dtx))
         if len(rest) > 3000:
             h += "<div class='nc'>… %s more not shown here; the text report has them with --full</div>" % fmt_n(len(rest) - 3000)
     return h
@@ -10648,6 +15703,10 @@ def hit_frame(h, ref):
     return "old"
 
 
+# Satellite 6.20 (containerized): where a card's file is on such a report. j: the log is the unit's lines in the journal
+# (j620_read, the source the Report's blocks use); glob: the file moved; none: 6.20 has no such thing.
+
+
 # ---- Learn: "Follow one through", a worked example read from the open report -------------------------------------
 
 
@@ -10655,10 +15714,11 @@ FOLDED_TOP = "what sos skipped"                # this block sits under the timel
 FOLDED_TOP_LABEL = "what sos skipped or could not finish while collecting"
 
 
+_TASKS_BAD = re.compile(r"^tasks: [1-9][0-9,]* ended in error or warning")      # the opening-panel line (SUM_RULES) that opens the Tasks tab
 _TL_ERR = re.compile(r"error|5xx|fail|out-of-memory", re.I)     # rows of error and failure lines; the rest are changes and activity
 
 
-def status_bar(ctx, secs):
+def status_bar(ctx, secs, tasks_tab=False):
     """The bar at the bottom of the inferno theme: a few of the report's own numbers in big digits, each a link to where
     it comes from. A number the report does not hold has no cell. Every other theme hides the bar."""
     def find(prefix):
@@ -10680,7 +15740,7 @@ def status_bar(ctx, secs):
     if b is not None:
         m = next((re.match(r"error/warning\s+([\d,]+)", l) for l in b["lines"] if l.startswith("error/warning")), None)
         if m:
-            cells.append((bid, m.group(1), "tasks in error or warning", "bad" if m.group(1) != "0" else "ok", ""))
+            cells.append((bid, m.group(1), "tasks in error or warning", "bad" if m.group(1) != "0" else "ok", "tkbad" if m.group(1) != "0" and tasks_tab else ""))
     when = parse_when(ctx.get("collected", ""))
     if when is not None:
         cells.append(("s01", when.strftime("%b %d %H:%M").upper(), "collected \u00b7 %s" % (ctx.get("hostname") or ""), "", "w"))
@@ -10707,6 +15767,71 @@ def status_bar(ctx, secs):
         for tg, v, lb, vc, cc in cells)
 
 
+def tl_quiet_text(lanes, nd, nb, coll):
+    """The line under the week table for the rows with no line: 'nothing in these 7 days: …' for the rows whose files reach
+    back the whole week, and, apart, the rows whose files start later, each with how far back it reaches."""
+    end = coll if coll is not None else nb - 1
+    whole, part = [], []
+    for ln in lanes:
+        fr = ln.get("from")
+        if not fr or fr <= 0:
+            whole.append(ln["label"])
+            continue
+        hrs = max(1, end - fr + 1)
+        part.append("%s (%s)" % (ln["label"], plural(hrs, "hour") if hrs < 48 else plural(hrs // 24, "day")))
+    bits = []
+    if whole:
+        bits.append("nothing in these %d days: %s" % (nd, ", ".join(whole)))
+    if part:
+        bits.append("nothing in what their logs hold, which is less than the %d days: %s" % (nd, ", ".join(part)))
+    return " · ".join(bits)
+
+
+TL_LABEL_FLOOR = 16         # characters: a week table with a row label this long keeps 96 px for its label column when it is squeezed
+
+
+def tl_opens(ln, serve, targets=None):
+    """What a click on an hour of a timeline row opens: 'search' (the row's lines of that hour, serve only), 'tasks' (the
+    Tasks tab), the id of a block of the Report, or '' (nothing)."""
+    if serve and ln.get("q"):
+        return "search"
+    if ln.get("task"):
+        return "tasks"
+    return (targets or {}).get(ln["label"]) or ""
+
+
+def tl_block_noun(label):
+    """What a timeline row that goes to a block of the Report finds there, in the words of its hint and tooltip."""
+    return "those files" if label.startswith("configuration files") else "those transactions" if label.startswith("package transactions") else "that hour in its block"
+
+
+def tl_click_hint(lanes, serve, targets=None):
+    """The words above the hour chart: which rows open lines (Search), which open tasks (the Tasks tab), which go to a
+    block of the Report and which open nothing, from the rows this report has."""
+    def names(xs):
+        return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]
+    kinds = {}
+    for ln in lanes:
+        o = tl_opens(ln, serve, targets)
+        kinds.setdefault(o if o in ("search", "tasks", "") else "block", []).append(ln["label"])
+    sr, tk, bl, no = (kinds.get(k, []) for k in ("search", "tasks", "block", ""))
+    bits = []
+    if tk:
+        bits.append("%s %s those tasks in the Tasks tab" % ("the task rows" if len(tk) > 1 else tk[0], "open" if len(tk) > 1 else "opens"))
+    for x in bl:
+        bits.append("%s goes to %s in the Report" % (x, tl_block_noun(x)))
+    if no and serve:
+        bits.append("%s %s nothing" % (names(no), "open" if len(no) > 1 else "opens"))
+    if sr:
+        rest = len(sr) > 2 and (tk or bl or no)
+        one = rest or len(sr) == 1
+        bits.append("%s %s Search on %s lines of that hour" % ("every other row" if rest else names(sr), "opens" if one else "open", "its" if one else "their"))
+    if no and not serve:
+        bits.append("%s nothing in this saved page: the lines of a row are searched with sosview-lite serve"
+                    % ("the other rows open" if (tk or bl) and len(no) > 1 else "the other row opens" if (tk or bl) else "the rows open"))
+    return "click a bar: " + " · ".join(bits) if bits else ""
+
+
 def _timeline_html(tl, serve, targets=None):
     """A week table: one row per kind of line, one cell per day with its count, darker for more; the day that is picked
     opens underneath, hour by hour. Rows of error and failure lines come first, then changes and activity."""
@@ -10728,7 +15853,8 @@ def _timeline_html(tl, serve, targets=None):
     sel = max(range(nd), key=lambda d: (errs[d], d)) if any(errs) else (coll // 24 if coll is not None else nd - 1)
     h = ["<details class='tlr' id='tlr' open><summary>timeline · %s to %s · %s · %s</summary>"
          % (esc(tl["start"][:10]), esc(tl["last_day"]), "host time" + ((" (%s)" % esc(tl["tz"])) if tl.get("tz") else ""), plural(len(rows), "row"))]
-    h.append("<div class='tltw'><table class='tlt'><thead><tr><th></th>")
+    # squeezed, the label column gives way first (ellipsis, the whole label in the tooltip); it keeps a floor only when a label is long enough to fill it
+    h.append("<div class='tltw%s'><table class='tlt'><thead><tr><th></th>" % (" tlw" if any(len(ln["label"]) >= TL_LABEL_FLOOR for _, ln, _ in rows) else ""))
     for d, day in enumerate(days):
         h.append("<th><button type='button' class='tday%s' data-d='%s' title='open this day hour by hour'>%s%s</button></th>"
                  % (" on" if d == sel else "", day.strftime("%Y-%m-%d"), day.strftime("%a %m-%d"), " <span class='tlcol'>◂ collected</span>" if coll is not None and coll // 24 == d else ""))
@@ -10749,21 +15875,22 @@ def _timeline_html(tl, serve, targets=None):
                     continue
                 a = 0.16 + 0.74 * n / mx
                 rgb = "255,92,122" if g == "p" else "34,211,238"
-                cells.append("<td class='tdc%s%s%s' data-d='%s' style='background:rgba(%s,%.2f);--a:%.2f%s' title='%s · %s'>%s</td>"
+                cells.append("<td class='tdc%s%s%s' data-d='%s' style='background:rgba(%s,%.2f);--a:%.2f%s' title='%s · %s%s'>%s</td>"
                              % (" sel" if d == sel else "", " mx" if n == mx else "", " hi" if a > 0.55 else "", dd, rgb, a, a, ";color:#0b0d13" if a > 0.55 else "",
-                                days[d].strftime("%a %m-%d"), esc(plural(n, "task" if ln.get("task") else "line" if ln["kind"] == "count" else "event")), fmt_n(n)))
-            h.append("<tr class='tl-%s'><td class='tll' title='%s'><i class='tlsq'></i>%s</td>%s<td class='tltot'>%s</td></tr>"
-                     % (g, esc(ln["src"] or ""), esc(ln["label"]), "".join(cells), fmt_n(ln["total"])))
+                                days[d].strftime("%a %m-%d"), esc(plural(n, "task" if ln.get("task") else "line" if ln["kind"] == "count" else "event")),
+                                " · click: open these tasks in the Tasks tab" if ln.get("task") else " · click: this day hour by hour, below", fmt_n(n)))
+            h.append("<tr class='tl-%s'%s><td class='tll' title='%s'><span class='tln'><span><i class='tlsq'></i>%s</span></span></td>%s<td class='tltot'>%s</td></tr>"     # a task row: a day with tasks opens them in the Tasks tab
+                     % (g, (" data-t='%s'" % ln["task"]) if ln.get("task") else "", esc(join_notes(ln["label"], ln["src"] or "", ln.get("note") or "")), esc(ln["label"]), "".join(cells), fmt_n(ln["total"])))
     h.append("</tbody></table></div>")
     if quiet:
-        h.append("<div class='gp tlq'>nothing in these %d days: %s</div>" % (nd, esc(", ".join(quiet))))
+        h.append("<div class='gp tlq'>%s</div>" % esc(tl_quiet_text([ln for _, ln, _ in lanes if not ln["total"]], nd, nb, coll)))
     # each day hour by hour; the page shows the one picked
+    hint = tl_click_hint([ln for _, ln, _ in rows], serve, targets)
     for d, day in enumerate(days):
         dd = day.strftime("%Y-%m-%d")
         h.append("<div class='tlday' data-d='%s'%s><div class='tldh'><b>%s, hour by hour</b><span class='gp'>%s%s</span></div>"
                  % (dd, "" if d == sel else " hidden", day.strftime("%A %m-%d"),
-                    "the number is the busiest hour of the row · click an hour to search that log for it, on a task row to open those tasks, on the configuration files row to go to those files" if serve
-                    else "the number is the busiest hour of the row · click an hour on a task row to open those tasks, on the configuration files row to go to those files",
+                    esc(" · ".join(x for x in ("the number is the busiest hour of the row", hint) if x)),
                     (" · <a href='#' class='tday2' data-d='%s'>search every log for errors on this day</a>" % dd) if serve else ""))
         h.append("<div class='tlg' data-s='%s' data-off='%d'><span></span><div class='tlx'>%s</div>"
                  % (esc(tl["start"]), tl.get("off") or 0, "".join("<span>%02d</span>" % hh for hh in range(0, 24, 3))))
@@ -10775,6 +15902,7 @@ def _timeline_html(tl, serve, targets=None):
             shown += 1
             mx = max(hb.values())
             tb = (targets or {}).get(ln["label"])        # a row with no log to search goes to its block in the Report
+            opens = tl_opens(ln, serve, targets)
             cells = []
             for hh in range(24):
                 k = d * 24 + hh
@@ -10787,10 +15915,11 @@ def _timeline_html(tl, serve, targets=None):
                 pct = int(18 + 82 * (n / mx) ** 0.5)
                 cells.append("<i class='v5%s' data-k='%d' style='--h:%d%%' title='%s · %s%s'>%s</i>" % (
                     " col" if k == coll else "", k, pct, when, esc(plural(n, "task" if ln.get("task") else "line" if ln["kind"] == "count" else "event")),
-                    " · click: open these tasks in the Tasks tab" if ln.get("task") else " · click: go to these files in the Report" if tb else "",
+                    " · click: these lines in Search" if opens == "search" else " · click: open these tasks in the Tasks tab" if opens == "tasks"
+                    else (" · click: go to %s in the Report" % tl_block_noun(ln["label"]).replace("those", "these")) if opens else "",
                     ("<b>%s</b>" % fmt_n(n)) if n == mx else ""))
             h.append("<span class='tll tl-%s' title='%s'><i class='tlsq'></i>%s</span><div class='tlc hb tl-%s%s' data-l='%d' data-q='%s' data-f='%s'%s>%s</div>"
-                     % (g, esc(ln["src"] or ""), esc(ln["label"]), g, " qable" if (serve and ln["q"]) else (" qable tq" if ln.get("task") else " qable tb" if tb else ""), li,
+                     % (g, esc(join_notes(ln["label"], ln["src"] or "")), esc(ln["label"]), g, " qable" if (serve and ln["q"]) else (" qable tq" if ln.get("task") else " qable tb" if tb else ""), li,
                         esc(ln["q"] or ""), esc(ln["src"] or ""), (" data-t='%s'" % ln["task"]) if ln.get("task") else (" data-b='%s'" % tb) if tb else "", "".join(cells)))
         if not shown:
             h.append("<span></span><div class='gp'>nothing on this day</div>")
@@ -10800,7 +15929,7 @@ def _timeline_html(tl, serve, targets=None):
 
 
 def _tiles_html(ctx, src_name):
-    """The summary as labelled tiles, shown in the clean view (the standard view keeps the one-line summary)."""
+    """The summary as labelled tiles, at the top of the Report tab in every view."""
     def tile(k, v, small="", mono=False, tip=""):
         if not v:
             return ""
@@ -10816,7 +15945,7 @@ def _tiles_html(ctx, src_name):
     lw = ctx.get("log_window", "") or ""
     lk, lv = (lw.split(" covers ", 1) + [""])[:2] if " covers " in lw else ("logs", lw)
     t = [tile("OS", short, tip=osn),
-         tile(ctx["role"], ctx.get("satellite") or "", tip=ctx.get("role_why", "")) if ctx.get("satellite") else tile("role", ctx.get("role", "")),
+         tile(ctx["role"], ctx.get("satellite") or "", "containerized (6.20)" if ctx.get("containerized") else "", tip=ctx.get("role_why", "")) if ctx.get("satellite") else tile("role", ctx.get("role", "")),
          tile("kernel", ctx.get("kernel", ""), mono=True),
          tile("up", up),
          tile("collected", colv, cols, tip=col),
@@ -10831,6 +15960,7 @@ def _tiles_html(ctx, src_name):
 
 def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=None, txt_name=None):
     tonly = bool(ctx.get("tasks_only"))        # a task export opened without a sosreport: the Tasks tab alone
+    tasks_tab = bool(tasks and tasks.get("rows") and tasks.get("source") == "sosreport")      # the Tasks tab holds the rows the Report's tasks line counts
     kb = ({"sigs": [], "playbooks": []})
     match = (None)
     h = ["<!doctype html><html lang='en' data-theme='neon'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>",
@@ -10854,7 +15984,7 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
     h.append("<a href='#' id='notesl' style='color:var(--dim);white-space:nowrap' title='lines, blocks, tasks and strings you pinned, with your comments; copy them as text (N)'>notes</a>")
     h.append("</div>" if tonly else "<a href='%s' style='color:var(--dim);white-space:nowrap'>report.txt ⇩</a></div>" % ("/report.txt" if serve else esc(txt_name or os.path.splitext(src_name)[0] + ".txt")))
     facts = [ctx["os"].replace("Red Hat Enterprise Linux release ", "RHEL ").replace("Red Hat Enterprise Linux Server release ", "RHEL "),
-             ctx["role"] + (" " + ctx["satellite"] if ctx.get("satellite") else "") + " (%s)" % ctx.get("role_why", ""), "kernel " + ctx["kernel"],
+             ctx["role"] + (" " + ctx["satellite"] if ctx.get("satellite") else "") + (" containerized (6.20)" if ctx.get("containerized") else "") + " (%s)" % ctx.get("role_why", ""), "kernel " + ctx["kernel"],
              re.sub(r"^.*?up\s+", "up ", ctx["uptime"]).split(",  ")[0], "sos " + ctx["sos_version"], "collected " + ctx["collected"],
              ctx.get("log_window", ""), "%s files" % fmt_n(ctx.get("files", 0)), src_name,
              "partial: the archive is damaged or cut short" if ctx.get("partial") else ""]
@@ -10871,11 +16001,18 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
         h.append(_tiles_html(ctx, src_name))
     # report pane
     nnc_all = sum(1 for s in secs for b in s["blocks"] if b["state"] == "nc")
-    # two views when the original script was asked for: its report first, then sosview's; a switch at the top of each
+    # the views of the Report, with a switch at the top of each: the original script's (when it was asked for), sosview's,
+    # the System report. The page opens on sosview's; data-rvo says the original script gave a report, so a remembered
+    # choice of it can be shown.
+    # the System report is the third view, where the build has it (not the bare build, not a task export alone)
     oview, oswitch, rv = ("", "", "")
+    has_sys = not (LITE or tonly) and t is not None
     if "orig" in ctx:
-        oview, oswitch = orig_html(ctx, secs, t, serve)
-        rv = " data-rv='%s' data-rvdef='%s'" % (("orig", "orig") if ctx["orig"].get("text") else ("own", "own"))
+        oview, oswitch = orig_html(ctx, secs, t, serve, has_sys)
+        rv = " data-rv='own' data-rvdef='own'%s" % (" data-rvo='1'" if ctx["orig"].get("text") else "")
+    elif has_sys:                               # the original script was not asked for: SOSVIEW | SYSTEM
+        oswitch = rv_switch(False, True) % ""
+        rv = " data-rv='own' data-rvdef='own'"
     h.append("<div class='pane on' id='pane-report' role='tabpanel' aria-labelledby='tab-report' data-pane='report'%s>%s<aside class='idx' id='ridx'%s><h4>SECTIONS</h4>" % (rv, oview, " data-rvv='own'" if rv else ""))
     h.append(""
              "<div class='itools'><label title='hide the %d blocks whose file is not in this sosreport'><input type='checkbox' id='hidenc'> hide not collected</label>"
@@ -10884,8 +16021,10 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
     if iss:
         nf = sum(1 for x in iss if x["state"] == "FOUND")
         nct = sum(1 for x in iss if x["state"] == "CANNOT")
+        nw = sum(1 for x in iss if x["state"] == "WAIT")
+        nn = sum(1 for x in iss if x["state"] == "NOTE")
         h.append("<a href='#s00' data-sec='s00' title='checks that compare one value with a fixed limit'><span class='n'>!</span><span>Potential issues</span><span class='m'><span class='m1'>%s</span><span class='m2'>%s</span></span></a>"
-                 % ("%d found" % nf if nf else ("%d cannot tell" % nct if nct else "clear"), nf or ""))
+                 % ("%d found" % nf if nf else ("%d waiting" % nw if nw else ("%d note%s" % (nn, "" if nn == 1 else "s") if nn else ("%d cannot tell" % nct if nct else "clear"))), nf or ""))
     for s in secs:
         nb = len(s["blocks"])
         nnc = sum(1 for b in s["blocks"] if b["state"] == "nc")
@@ -10902,11 +16041,12 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
         h.append("<div class='cmp'><h4>COMPARE</h4>%s</div>" % "".join(cmp_))
     h.append("</aside><div class='split' data-for='ridx' data-side='left'%s title='drag to resize, all the way left to hide · double-click to reset'></div><main class='doc'%s>%s"
              % ((" data-rvv='own'", " data-rvv='own'", oswitch) if rv else ("", "", "")))
-    h.append(issues_html(ctx, secs))
+    h.append(issues_html(ctx, secs, serve, t))
     itr = in_this_report(ctx, secs)
     if itr:
         h.append("<div class='inrep' id='inrep'><div class='lbl'>IN THIS REPORT <span>counts and times from the blocks below; click a line to go there</span></div>%s</div>" % "".join(
-            ("<a href='#learn/seen' class='lk' data-card='seen'>%s</a>" % esc(tx)) if tg.startswith("learn:") else ("<a href='#%s'>%s</a>" % (tg, esc(tx))) for tx, tg in itr))
+            ("<a href='#learn/seen' class='lk' data-card='seen'>%s</a>" % esc(tx)) if tg.startswith("learn:") else
+            ("<a href='#%s' class='tkbad' title='open the Tasks tab on these tasks'>%s</a>" % (tg, esc(tx))) if tasks_tab and _TASKS_BAD.match(tx) else ("<a href='#%s'>%s</a>" % (tg, esc(tx))) for tx, tg in itr))
     targets = {}                               # timeline rows that point at a block: the row's label -> that block's id
     for ln in (ctx.get("timeline") or {}).get("lanes") or []:
         if ln.get("blk"):
@@ -10937,24 +16077,22 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
                 acts.append("<button type='button' class='cp' data-cmd='%s' title='copy the command (y)'>copy</button>" % esc(b["cmd"]))
             acts.append("<button type='button' class='cpb' title='copy title, command and output (Y)'>copy block</button>")
             acts.append("<button type='button' class='pin' title='pin this block to your notes (p)'>pin</button>")
-            vsrc = [x for x in b["src"] if "/" in x and not x.endswith("/") and not x.startswith("@")]
-            if t is not None:  # link the first file the block names that is really in the report
-                vsrc = [x for x in vsrc if os.path.isfile(os.path.join(t.root, x))] or vsrc
+            vsrc = _view_files(t, b)             # the files of the report the block read
             if vsrc and serve:
-                ln = _first_line_no(t, vsrc[0], b)
-                acts.append("<button type='button' class='vw' data-view='%s:%d' title='open %s in the viewer at the lines shown'>view file</button>" % (esc(vsrc[0]), ln, esc(vsrc[0])))
+                vf, ln = _view_target(t, b, vsrc)   # the file of the first row shown, at its line
+                acts.append("<button type='button' class='vw' data-view='%s:%d' title='open %s in the viewer at the lines shown'>view file</button>" % (esc(vf), ln, esc(vf)))
             lid = ("")        # a block that names no card gets the card of the file it reads
             acts.append("<a href='#b%s-%d' class='pl' title='link to this block'>#</a>" % (s["num"], i))
             note = ("<span class='note'>%s</span>" % esc(b["note"])) if (b["note"] and b["state"] == "ok") else ""
             quiet = b["state"] in ("nc", "empty")       # nothing to show: one line in place, which opens to the command
-            folded = b.get("fold") and b["state"] == "ok"   # closed by default: one line with its count, which opens to the block
-            if quiet:
-                note = "<span class='qn'>%s</span>" % esc(b["note"])
+            folded = False      # blocks marked rare (fold, CLOSED_BY_DEFAULT) start open too since 2.67; "what sos skipped" stays closed under the timeline
+            if quiet:               # the whole note is in the tooltip: the line itself shows two lines of it at most
+                note = "<span class='qn' title='%s'>%s</span>" % (esc(b["note"]), esc(b["note"]))
             elif folded:        # a tag with what is inside, so it does not read as a block with nothing in it
                 note = "<span class='ftag'>%s · closed</span><span class='qn'>%s</span>" % (esc(plural(len(b["lines"]), "line")), esc(b["note"] or ""))
             h.append("<div class='blk%s%s' id='b%s-%d'><div class='bh'%s><span class='t'>// %s</span>%s<span class='act'>%s</span></div>" % (
                 " nc" if b["state"] == "nc" else "", " quiet" if quiet else " quiet fold" if folded else "", s["num"], i,
-                " title='click to show the command that was checked'" if quiet else " title='click to open'" if folded else "", esc(b["title"]), note, "".join(acts)))
+                " title='click to show the command that was checked'" if quiet else " title='click to open'" if folded else "", esc(shown_title(b)), note, "".join(acts)))
             if b["cmd"]:
                 h.append("<div class='cmd%s%s' title='%s'><span class='g'>%s</span> %s</div>" % (" approx" if b["approx"] else "", " long" if len(b["cmd"]) > 150 else "", ("click to show the whole command · " if len(b["cmd"]) > 150 else "") + ("≈ this command gives the same information in another shape: sosview counted, sorted, shortened or lined it up" if b["approx"] else "$ run in the extracted report, this command prints exactly these lines"), "≈" if b["approx"] else "$", esc(b["cmd"])))
             h.append(_out_html(b, limit=b.get("show") or 25, match=match, sigs=kb["sigs"], serve=serve) + "</div>")
@@ -10964,17 +16102,21 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
                 h = sec_h
         h.append("</section>")
     h[top_at:top_at] = top
-    h.append("</main></div>")
+    h.append("</main>%s</div>" % (render_system(ctx, t, serve, oswitch) if has_sys else ""))     # the System report: the Report's third view
     # search pane
     h.append("<div class='pane' id='pane-search' role='tabpanel' aria-labelledby='tab-search' data-pane='search' style='flex-direction:column'>")
     if serve:
-        opts = "".join("<option value='%s'>%s</option>" % (pid, esc(lbl)) for pid, lbl, _ in PRESETS)
-        h.append("<div class='sbox'><form class='sform' id='sf' role='search'><label class='in'><span style='color:var(--cmd)'>/</span><input id='q' type='search' list='qhist' aria-label='search' placeholder='text or regex, e.g.  Connection refused|timed out' autocomplete='off'></label>"
-                 "<label style='display:flex;align-items:center;gap:8px;color:var(--dim)'>in<select id='preset' aria-label='which files'>%s</select></label><button class='btn' type='submit'>search</button>"
-                 "<button class='btn2' type='button' id='sstop' hidden>stop</button><button class='btn2 sfb' type='button' id='sfold' title='show or hide the search options (o); they also fold away while you scroll the results'>options ▴</button></form>" % opts)
-        h.append("<div class='quick'><span>ready-made:</span>%s<span style='color:var(--dim2)'>fills the box; edit it before or after</span></div>"
-                 % "".join("<button type='button' class='chip' aria-pressed='false' data-q='%s' data-cs='%d' data-x='%s' title='%s&#10;&#10;%s'>%s</button>"
-                           % (esc(q), 1 if cs else 0, esc(x), esc(desc), esc(q), esc(lbl)) for _, lbl, q, cs, x, desc in QUICK))
+        p620 = PRESET_NAMES_620 if ctx.get("containerized") else {}        # 6.20: what the same preset reads there
+        opts = "".join("<option value='%s'%s>%s</option>" % (pid, " selected" if pid == DEFAULT_SCOPE else "", esc(p620.get(pid, lbl))) for pid, lbl, _ in PRESETS)
+        # one row: the box, a small menu of ready-made searches, where to search, the button; the options stay folded
+        h.append("<div class='sbox folded'><form class='sform' id='sf' role='search'><label class='in'><span style='color:var(--cmd)'>/</span><input id='q' type='search' list='qhist' aria-label='search' placeholder='text or regex, e.g.  Connection refused|timed out' autocomplete='off'></label>"
+                 "<span class='qk'><button class='btn2' type='button' id='qkb' aria-haspopup='true' aria-expanded='false' title='ready-made searches: each fills the box, to edit before or after'>quick ▾</button>"
+                 "<span class='qkm' id='qkm' hidden>%s</span></span>"
+                 "<label style='display:flex;align-items:center;gap:8px;color:var(--dim)'>in<select id='preset' aria-label='which logs' title='Satellite logs: Foreman, the smart proxy, Candlepin, Pulp, httpd, PostgreSQL, the installer, and the system-log lines of their units.&#10;Satellite + related RHEL lines: every log, but of the other logs only the lines that name Satellite or subscription management.'>%s</select></label><button class='btn' type='submit'>search</button>"
+                 "<button class='btn2' type='button' id='sstop' hidden>stop</button><button class='btn2 sfb' type='button' id='sfold' title='show or hide the search options (o)'>options ▸</button></form>"
+                 % ("<button type='button' class='chip' data-home='1' title='back to the list of known problems in this report'>known problems</button>" +
+                    "".join("<button type='button' class='chip' aria-pressed='false' data-q='%s' data-cs='%d' data-x='%s' title='%s&#10;&#10;%s'>%s</button>"
+                            % (esc(q), 1 if cs else 0, esc(x), esc(desc), esc(q), esc(lbl)) for _, lbl, q, cs, x, desc in QUICK), opts))
         h.append("<div class='sopts'><span class='smode' id='smode' role='group' aria-label='how the text matches'>match"
                  "<button type='button' data-m='re' aria-pressed='true' title='a regular expression, as typed'>regex</button>"
                  "<button type='button' data-m='ex' aria-pressed='false' title='the text as typed: . / ? and the rest mean themselves'>exact text</button>"
@@ -10985,11 +16127,11 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
                  "<label>context <select id='o_ctx'><option>0</option><option selected>1</option><option>2</option><option>5</option></select></label>"
                  "<label title='lines with a time inside this window only; lines without a time are left out'>between <input id='o_from' class='tin' placeholder='2026-11-02 08:00' autocomplete='off'> and <input id='o_to' class='tin' placeholder='10:30' autocomplete='off'></label>"
                  "<label title='sos collects the journal more than once (whole, this boot, last boot); search them all'><input type='checkbox' id='o_dup'> include duplicate journal copies</label></div>"
-                 "<div class='sstat'><span id='sstat'>search the logs of this sosreport. Dated and rotated copies of a log are searched as one log. Untick files on the left to leave them out.</span><span class='sact' id='sact'></span></div></div>")
+                 "<div class='sstat'><span id='sstat'>search the logs of this sosreport: the result is one row per distinct message, the most recent first.</span><span class='sact' id='sact'></span></div></div>")
         h.append("<div class='scols'><aside class='sfiles' id='sfiles'></aside><div class='split' data-for='sfiles' data-side='left' title='drag to resize, all the way left to hide · double-click to reset'></div>"
-                 "<div class='sres' id='sres'><div class='dist' id='dist'></div></div><div class='split' data-for='sview' data-side='right' title='drag to resize · double-click to reset'></div>"
-                 "<aside class='view' id='sview'><div class='vh'><a href='#' class='btn2' id='vback' hidden style='white-space:nowrap;flex:none' title='go back to where you clicked view file'>‹ back</a><b id='vpath' style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0'>no file open</b><span id='vpos' style='white-space:nowrap'></span><span class='r'><button class='btn2' type='button' id='vprev'>‹ prev</button>"
-                 "<button class='btn2' type='button' id='vnext'>next ›</button><input id='vat' class='tin' placeholder='go to time' title='jump to the first line at or after a time, e.g. 2026-11-02 14:05 or Nov 2 14:05' autocomplete='off'><button class='btn2' type='button' id='vpin' title='pin the selected line to your notes'>pin</button><button class='btn2' type='button' id='vwide' title='widen / narrow this pane'>⇔</button><a class='btn2' id='vraw' href='#' target='_blank' style='display:flex;align-items:center'>raw ↗</a></span></div>"
+                 "<div class='sres' id='sres'><div class='dist' id='dist'></div></div><div class='split pcol' data-for='sview' data-side='right' title='drag to resize · double-click to reset'></div>"
+                 "<aside class='view pcol' id='sview'><div class='vh'><a href='#' class='btn2' id='vback' hidden style='white-space:nowrap;flex:none' title='go back to where you clicked view file'>‹ back</a><b id='vpath' style='overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0'>no file open</b><span id='vpos' style='white-space:nowrap'></span><span class='r'><button class='btn2' type='button' id='vprev'>‹ prev</button>"
+                 "<button class='btn2' type='button' id='vnext'>next ›</button><input id='vat' class='tin' placeholder='go to time' title='jump to the first line at or after a time, e.g. 2026-11-02 14:05 or Nov 2 14:05' autocomplete='off'><button class='btn2' type='button' id='vpin' title='pin the selected line to your notes'>pin</button><button class='btn2' type='button' id='vwide' title='widen / narrow this pane'>⇔</button><a class='btn2' id='vraw' href='#' target='_blank' style='display:flex;align-items:center'>raw ↗</a><button class='btn2' type='button' id='vclose' title='close the file viewer (Esc)'>close ✕</button></span></div>"
                  "<div class='vb' id='vb'></div><div class='vf' id='vf'>click a line to open the file here</div></aside></div>")
     else:
         h.append("<div class='doc'><div class='nc' style='font-size:14px'>Search runs against the extracted sosreport, so it needs the local server:<br><br>"
@@ -11013,7 +16155,8 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
                       if t is not None and any(v.get("headless") and table_name(k) == "foreman_tasks_tasks" for k, v in t.table_info.items()) else
                       "no task data: sos_commands/foreman/foreman_tasks_tasks is not in this sosreport"}
     cw = parse_when(ctx.get("collected", ""))
-    tdata = dict(tdata, collected=cw.strftime("%Y-%m-%d %H:%M:%S") if cw else "")
+    tdata = dict(tdata, collected=cw.strftime("%Y-%m-%d %H:%M:%S") if cw else "",
+                 hostoff=offset_text(ctx["utc_offset"], ctx.get("tz", "")) if ctx.get("utc_offset") is not None else "")       # the Tasks tab says its times are UTC and what host time is
     tfull = {}
     if not serve and t is not None and tasks and tasks.get("source") == "sosreport":
         try:
@@ -11023,9 +16166,20 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
     h.append("<script>var PKI=%s;</script>" % json.dumps(ctx.get("pkinfo") or {}).replace("</", "<\\/"))
     h.append("<script>var SERVE=%s;var TASKS=%s;var EXPORTS=%s;var TASKFULL=%s;</script>" % ("true" if serve else "false", json.dumps(tdata).replace("</", "<\\/"),
              json.dumps(exports or []).replace("</", "<\\/"), json.dumps(tfull, default=str).replace("</", "<\\/")))
+    # Satellite 6.20: the logs a task's lines are looked up in, in words ('' on any other report): the Tasks tab names them
+    h.append("<script>var C620=%s;</script>" % json.dumps((around_label(t) or "the journal") if (t is not None and ctx.get("containerized")) else ""))
+    h.append("<script>var DNFTX=%s;</script>" % json.dumps({} if tonly else dnf_page(t, ctx, serve)).replace("</", "<\\/"))
     sj = [{"s": x["s"], "f": x["f"], "u": 1 if sig_applies(x, ctx["role"]) else 0, "pb": x["pb"], "c": x["c"] + (" (also appears in normal operation; decoded, not counted)" if x.get("common") else ""),
            "k": x["k"], "w": x["w"], "l": x.get("l", ""), "v": x.get("v", ""), "r": x.get("rx") or "", "g": x.get("g", ""), "x": x.get("x") or []} for x in kb["sigs"]]
     pbt = dict((p["id"], p["title"]) for p in kb["playbooks"])
+    kp = []
+    if serve and not tonly:
+        try:
+            kp = known_problems(ctx, (None))
+        except Exception:                # the box is a help, never a reason for the page to fail
+            kp = []
+    h.append("<script>var KNOWNP=%s;var KNOWNN=%s;</script>" % (json.dumps(kp, ensure_ascii=False).replace("</", "<\\/"),
+                                                              json.dumps({"catalog": (0), "learned": len(load_learned()) if serve and not tonly else 0})))
     h.append("<script>var SIGS=%s;var PBT=%s;var PBS=%s;var TASKPB=%s;</script>" % tuple(json.dumps(v, ensure_ascii=False).replace("</", "<\\/") for v in (((sj, pbt, {}, {})))))
     h.append("<aside class='notes' id='notes' aria-label='your notes'></aside>")
     if serve and not tonly:
@@ -11040,7 +16194,7 @@ def render_html(ctx, secs, src_name, serve=False, tasks=None, exports=None, t=No
                  "<div class='gp rnn'>your own shell commands, pipes and scripts · ↑ ↓ earlier commands · Ctrl-C stops · $SOSREPORT is the report directory · "
                  "programs that take over the screen (less, vim, top) do not work here · a command is stopped after %d minutes · commands can change files</div></section>" % (RUN_SECONDS // 60))
     h.append("<datalist id='qhist'></datalist><div class='kbov' id='keys' role='dialog' aria-label='keyboard shortcuts'></div>")
-    h.append(status_bar(ctx, secs))
+    h.append(status_bar(ctx, secs, tasks_tab))
     h.append("<script>%s%s</script></body></html>" % (COLOR_JS, JS))
     if tonly:                                  # the Tasks pane is the one that is open before the script runs
         return "".join(h).replace("<div class='pane on' id='pane-report'", "<div class='pane' id='pane-report'", 1).replace("<div class='pane' id='pane-tasks'", "<div class='pane on' id='pane-tasks'", 1)
@@ -11113,13 +16267,21 @@ function esc(t){return String(t).replace(/[&<>"']/g,function(c){return{'&':'&amp
 /* tabs */
 /* tabs: each switch is a step in the browser history, so Back returns to the tab, and in the Report to the same place */
 function curTab(){var p=$('.pane.on');return p?p.dataset.pane:'report'}
-function tab(id,nopush){if(TONLY)id='tasks';var was=curTab();if(was==='report'&&id!=='report')tab.ry=window.pageYOffset;document.body.dataset.tab=id;
- if(!nopush&&was!==id){try{if(was==='report')history.replaceState({tab:'report',y:window.pageYOffset},'',location.hash||'#report');history.pushState({tab:id},'','#'+id)}catch(e){}}
+function tab(id,nopush){if(TONLY)id='tasks';if(id==='system'){tab('report',nopush);if(RV.has('sys')){RV.set('sys',true);window.scrollTo(0,0)}return}   /* the System report was a tab once: its address and its key open the Report on SYSTEM */
+ var was=curTab();if(was==='report'&&id!=='report')tab.ry=window.pageYOffset;document.body.dataset.tab=id;
+ if(!nopush&&was!==id){try{if(was==='report')history.replaceState({tab:'report',y:tab.ry},'',location.hash||'#report');   /* tab.ry: read above, before the summary boxes leave the page and move it */history.pushState({tab:id},'','#'+id);tab.fresh=id}catch(e){}}
  $$('.tabs button').forEach(function(b){b.setAttribute('aria-selected',b.dataset.tab===id?'true':'false')});$$('.pane').forEach(function(p){p.classList.toggle('on',p.dataset.pane===id)});document.body.dataset.tab=id;
  if(id==='tasks')Tasks.init();if(id==='search'&&window.Search)Search.init();if(id!=='report')window.scrollTo(0,0);
  else if(was!=='report'&&typeof tab.ry==='number')window.scrollTo(0,tab.ry);   /* back on the Report: where it was left; a caller that goes to a block scrolls there after this */
  fit()}
 function setHash(h){try{history.replaceState(history.state,'',h)}catch(e){}}
+/* a step the Back button returns from: something opened inside a tab (a search, a file, a task, an id). The place left keeps its scroll position */
+function navHash(h,st){try{if(location.hash===h){history.replaceState(history.state,'',h);return false}
+ if(tab.fresh&&tab.fresh===curTab()&&location.hash==='#'+curTab()){tab.fresh='';history.replaceState({tab:curTab()},'',h);return true}   /* the tab was opened for this: one step, not two */
+ var s0=history.state||{tab:curTab()};if(curTab()==='report')s0=Object.assign({},s0,{y:window.pageYOffset});history.replaceState(s0,'',location.hash||('#'+curTab()));
+ history.pushState(Object.assign({tab:curTab()},st||{}),'',h);return true}catch(e){}return false}
+/* anything the user does next on a freshly opened tab is a step of its own */
+document.addEventListener('click',function(){tab.fresh=''},true);document.addEventListener('keydown',function(){tab.fresh=''},true);
 /* the search and task panes fill the window below the header; their side panes are resizable */
 function fit(){var hud=$('#hud'),bot=hud&&hud.offsetHeight?hud.offsetHeight+2:31;   /* the bar at the bottom: the key hints, or the status bar of the inferno theme */
  $$('.scols,.tcols').forEach(function(el){if(el.offsetParent)el.style.height=Math.max(300,window.innerHeight-el.getBoundingClientRect().top-window.scrollY+window.pageYOffset-bot)+'px'})}
@@ -11141,7 +16303,7 @@ var Side={key:function(el){return 'sv.c.'+el.id},
   var c=document.createElement('button');c.type='button';c.className='pcl';c.title='hide this panel (b)';c.textContent='‹';el.insertBefore(c,el.firstChild);c.onclick=function(){Side.set(el,true)};
   var g=document.createElement('i');sp.appendChild(g);
   try{if(localStorage.getItem(Side.key(el))==='1')Side.set(el,true)}catch(e){}},
- toggle:function(){var p=$('.pane.on');var sp=p&&$('.split[data-side=left]',p);if(!sp)return;var el=document.getElementById(sp.dataset.for);if(el)this.set(el,!el.classList.contains('pcol'))}};
+ toggle:function(){var p=$('.pane.on');if(p&&p.dataset.rv==='sys')return;   /* the System report has no side panel */var sp=p&&$('.split[data-side=left]',p);if(!sp)return;var el=document.getElementById(sp.dataset.for);if(el)this.set(el,!el.classList.contains('pcol'))}};
 $$('.split').forEach(function(sp){Side.init(sp);splitter(sp)});
 /* panels that float over the right side (task details, notes): drag the left edge to resize, double-click it to reset; widths kept in this browser */
 /* the full record of one task: every step with its error and backtrace, each step's input and output, the plan's
@@ -11184,7 +16346,7 @@ var TaskFull={cur:null,
   if(rqf&&!$('#treq')&&$('#tidv'))$('#tidv').insertAdjacentHTML('afterend',reqKV(rqf));
   if(d.facts&&d.facts.length){h+='<div class="lbl">FROM THE INPUT AND OUTPUT</div>'+this.kv(d.facts);
    var rq='';d.facts.forEach(function(f){if(f[0]==='request id'&&/^[0-9a-f]{8}/.test(f[1]))rq=f[1].slice(0,8)});
-   if(rq&&LOGS)h+='<div style="padding:2px 0 6px"><a href="#" class="rid" data-q="'+rq+'" title="the web or API call that started this task, as production.log recorded it">follow this request ('+rq+') ›</a></div>'}
+   if(rq&&LOGS)h+='<div style="padding:2px 0 6px"><a href="#" class="rid" data-q="'+rq+'" title="the web or API call that started this task, as '+(C620?'the foreman container&#39;s lines in the journal':'production.log')+' recorded it">follow this request ('+rq+') ›</a></div>'}
   if(d.pulp&&d.pulp.length)h+='<div class="lbl">PULP TASKS ('+d.pulp.length+')</div>'+d.pulp.map(function(p){var r=[['id',p.id]];['name','state','started_at','finished_at','error.description','error.traceback'].forEach(function(k){if(p[k])r.push([k,p[k]])});return self.kv(r)+self.psteps(p.steps)}).join('<hr class="tsep">');
   if(d.steps&&d.steps.length){h+='<div class="lbl">STEPS ('+d.steps.length+')<span class="gp" style="margin-left:8px">click a step for its error, input and output</span></div>';
    h+=d.steps.map(function(s){var a=acts[s.action]||{},er=s.error;
@@ -11224,22 +16386,23 @@ Edge.add($('#td'));Edge.add($('#notes'));
 document.body.dataset.tab=curTab();
 document.addEventListener('keydown',function(e){var tg=e.target.tagName;if(tg==='INPUT'||tg==='TEXTAREA'||tg==='SELECT'||e.ctrlKey||e.metaKey||e.altKey)return;if(e.key==='b')Side.toggle();else if(e.key==='o'&&curTab()==='search')SFold.toggle()});
 /* search options fold away while you scroll the results, and come back at the top; the options button keeps them folded or open */
-var SFold={auto:false,set:function(f){var b=$('.sbox');if(!b)return;b.classList.toggle('folded',f);document.body.classList.toggle('sfold',f);var x=$('#sfold');if(x)x.textContent=f?'options ▾':'options ▴';fit()},
+var SFold={auto:false,set:function(f){var b=$('.sbox');if(!b)return;b.classList.toggle('folded',f);document.body.classList.toggle('sfold',f);var x=$('#sfold');if(x)x.textContent=f?'options ▸':'options ▾';fit()},
  is:function(){var b=$('.sbox');return !!(b&&b.classList.contains('folded'))},
  toggle:function(){var f=!this.is();this.auto=false;this.set(f);try{localStorage.setItem('sv.sfold',f?'1':'0')}catch(e){}}};
-if($('#sfold')){$('#sfold').onclick=function(){SFold.toggle()};try{if(localStorage.getItem('sv.sfold')==='1')SFold.set(true)}catch(e){}
+if($('#sfold')){$('#sfold').onclick=function(){SFold.toggle()};try{SFold.set(localStorage.getItem('sv.sfold')!=='0')}catch(e){SFold.set(true)}
  var sres=$('#sres');if(sres)sres.addEventListener('scroll',function(){if(!SFold.is()&&sres.scrollTop>80){SFold.auto=true;SFold.set(true)}else if(SFold.auto&&sres.scrollTop===0){SFold.auto=false;SFold.set(false)}},{passive:true})}
 if(SERVE)document.body.classList.add('serve');
 /* a task export opened without a sosreport: the Tasks tab alone, and nothing that reads a log */
 var TONLY=document.body.classList.contains('tonly'),LOGS=SERVE&&!TONLY;
 window.svTab=tab;$$('.tabs button').forEach(function(b){b.addEventListener('click',function(){tab(b.dataset.tab)})});document.body.dataset.tab='report';
 function store(k,v){try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){return null}}
-/* the Report's two views, when the original script ran: its report and sosview's; the choice is remembered */
+/* the Report's views: the original script's report (when it ran), sosview's, and the System report; the choice is remembered */
 var RV={pane:function(){var p=$('#pane-report');return p&&p.dataset.rv?p:null},
- set:function(v,keep){var p=this.pane();if(!p)return;p.dataset.rv=v;$$('.rvb').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.rv===v?'true':'false')});if(!keep)store('sv.rv',v);if(typeof fit==='function')fit()},
- toggle:function(){var p=this.pane();if(p){this.set(p.dataset.rv==='orig'?'own':'orig');window.scrollTo(0,0)}},
+ has:function(v){var p=this.pane();return !!(p&&$('[data-rvv='+v+']',p))},
+ set:function(v,keep){var p=this.pane();if(!p||(v==='sys'&&!this.has('sys')))return;p.dataset.rv=v;$$('.rvb').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.rv===v?'true':'false')});if(!keep)store('sv.rv',v);if(typeof fit==='function')fit()},
+ toggle:function(){var p=this.pane();if(p&&this.has('orig')){this.set(p.dataset.rv==='orig'?'own':'orig');window.scrollTo(0,0)}},
  reveal:function(el){var p=this.pane();if(!p||!el||!el.closest)return;var m=el.closest('[data-rvv]');if(m&&m.dataset.rvv!==p.dataset.rv)this.set(m.dataset.rvv,true)},
- init:function(){var p=this.pane();if(!p)return;var s=store('sv.rv');this.set(p.dataset.rvdef==='orig'&&(s==='orig'||s==='own')?s:p.dataset.rvdef,true);
+ init:function(){var p=this.pane();if(!p)return;var s=store('sv.rv');this.set(s==='sys'&&this.has('sys')?s:s==='orig'&&p.dataset.rvo?s:p.dataset.rvdef,true);   /* opens on sosview's report; a choice made on the switch (or with o) is the only thing stored */
   var h=location.hash&&location.hash.length>1?document.getElementById(location.hash.slice(1)):null;if(h&&h.closest('[data-rvv]')){this.reveal(h);setTimeout(function(){h.scrollIntoView({block:'start'})},0)}var self=this;
   document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.rvb,.rvb2');if(b){e.preventDefault();self.set(b.dataset.rv);window.scrollTo(0,0);return}
    var o=e.target.closest&&e.target.closest('a.osame');if(o){e.preventDefault();var t=document.getElementById(o.dataset.b);if(t){self.set('own');t.scrollIntoView({block:'start'});window.scrollBy(0,-70);t.classList.add('flash');setTimeout(function(){t.classList.remove('flash')},1600);setHash('#'+t.id)}return}
@@ -11442,7 +16605,7 @@ document.addEventListener('keydown',function(e){var tg=e.target.tagName;if(tg===
 /* ? : every keyboard shortcut, by tab */
 var Keys={html:function(){var g=[['Everywhere',[['/','search the logs'],['1 – 4','Report, Tasks, Search, Learn'],['N','your notes'],['`','run a command line in the report directory'],['c','colours on or off'],['t','theme: neon, dark, light, inferno'],['v','view: standard or clean'],['?','this list'],['Esc','close a panel, or back']]],
   ['Report',[['b','hide or show the sections panel'],['j / k','next / previous block'],['[ / ]','previous / next section'],['y / Y','copy the command / the whole block'],['p','pin the block to your notes'],['w','wrap long lines'],['o','original script / sosview, when the original ran']]],
-  ['Search',[['Enter','search'],['o','fold or open the search options'],['b','hide or show the files panel'],['n / p','next / previous match in the viewer']]],
+  ['Search',[['Enter','search'],['o','fold or open the search options'],['b','hide or show the files panel'],['n / p','next / previous match in the viewer'],['Esc','close the file viewer']]],
   ['Tasks',[['click a row','its details'],['Esc','close the details']]],['Learn',[['type','search all of Learn'],['↑ ↓ Enter','choose a result'],['Esc','back to Start here']]]];
   if(!$('#pane-learn')){g.pop();g[0][1]=g[0][1].filter(function(k){return k[0]!=='t'});g[0][1][1]=['1 – 3','Report, Tasks, Search']}
   return '<div class="kh"><b>Keyboard shortcuts</b><button type="button" class="tdx" id="kx" title="close (Esc)">✕</button></div><div class="kg">'+g.map(function(x){return '<div><div class="lbl">'+esc(x[0].toUpperCase())+'</div>'+x[1].map(function(k){return '<div class="kr"><kbd>'+esc(k[0])+'</kbd><span>'+esc(k[1])+'</span></div>'}).join('')+'</div>'}).join('')+'</div>'},
@@ -11481,17 +16644,34 @@ function searchFor(q,opts){if(!SERVE||!window.Search)return;opts=opts||{};tab('s
  if(opts.preset&&$('#preset').value!==opts.preset){$('#preset').value=opts.preset;Search.ready=Search.loadFiles()}Search.run()}
 /* timeline: an hour of a row searches that row's log for that hour */
 (function(){var tl=$('#tlr');if(!tl)return;try{if(localStorage.getItem('sv.tl')==='0')tl.open=false}catch(e){}tl.addEventListener('toggle',function(){if(tl._auto){tl._auto=false;return}store('sv.tl',tl.open?'1':'0')})})();
+/* a package transaction opens under its row (a block of the Report, or the file viewer on dnf_history): what ran, the result, the packages.
+   The detail is in the page (DNFTX.tx, by transaction id); a click on the row again closes it. In the clean view the row is a table row. */
+var DTX={html:function(id){var x=(typeof DNFTX!=='undefined'&&DNFTX&&DNFTX.tx)||{};return x[id]||''},
+ toggle:function(el,open){var tr=el.closest('tr'),host=tr||el,nx=host.nextElementSibling;
+  if(nx&&nx.classList.contains('dtxd')){if(open)return;nx.parentNode.removeChild(nx);el.classList.remove('op');return}
+  var h=this.html(el.dataset.tx),d;if(!h)h='<span class="dts"><span class="dtl">this page holds no detail for transaction '+esc(el.dataset.tx||'')+' (it keeps the newest ones)</span></span>';
+  if(tr){d=document.createElement('tr');d.className='dtxd';var td=document.createElement('td');td.colSpan=99;td.innerHTML=h;d.appendChild(td)}
+  else{d=document.createElement(el.tagName==='DIV'?'div':'span');d.className='dtxd';d.innerHTML=h}
+  host.parentNode.insertBefore(d,host.nextSibling);el.classList.add('op')}};
+document.addEventListener('keydown',function(e){if((e.key==='Enter'||e.key===' ')&&e.target&&e.target.classList&&e.target.classList.contains('dtx')){e.preventDefault();DTX.toggle(e.target)}});
 /* timeline: a day of the week table opens underneath, hour by hour */
 var TL={sel:function(d){var t=$('#tlr');if(!t||!d)return;var p=$('.tlday[data-d="'+d+'"]',t);if(!p)return;$$('.tlday',t).forEach(function(x){x.hidden=x!==p});$$('.tday',t).forEach(function(x){x.classList.toggle('on',x.dataset.d===d)});$$('.tdc',t).forEach(function(x){x.classList.toggle('sel',x.dataset.d===d)})}};
 function dayFocus(d){if(d)TL.sel(d)}
-$$('#tlr .tday,#tlr .tdc').forEach(function(x){x.addEventListener('click',function(){TL.sel(x.dataset.d)})});
-$$('#tlr .tday2').forEach(function(x){x.addEventListener('click',function(e){e.preventDefault();var d=x.dataset.d,b=$('.quick .chip[data-q]');
+$$('#tlr .tday,#tlr .tdc').forEach(function(x){x.addEventListener('click',function(){TL.sel(x.dataset.d);
+ /* a task row of the week table: a day that has tasks opens them in the Tasks tab (the same window an hour of that row opens, a day long) */
+ var tr=x.closest('tr[data-t]'),tb=$('#tlr .tlg');if(!tr||x.classList.contains('z')||!x.classList.contains('tdc')||!tb||!tb.dataset.s)return;   /* .tlg: where the week starts, and the host's offset */
+ var h0=new Date(tb.dataset.s.replace(' ','T')+':00Z').getTime()+$$('.tdc',tr).indexOf(x)*86400000,u0=h0-(+tb.dataset.off||0)*60000,f=function(t){return new Date(t).toISOString().slice(0,16).replace('T',' ')};
+ Tasks.focus('taskhour',JSON.stringify({a:f(u0),b:f(u0+86400000),k:tr.dataset.t,host:f(h0),day:x.dataset.d}))})});
+$$('#tlr .tday2').forEach(function(x){x.addEventListener('click',function(e){e.preventDefault();var d=x.dataset.d,b=$('.qkm .chip[data-q]');
  var q=b?b.dataset.q:'error';if($('#o_x'))$('#o_x').value=b&&b.dataset.x?b.dataset.x:'';searchFor(q,{cs:b?b.dataset.cs==='1':false,from:d+' 00:00',to:d+' 23:59:59'})})});
 $$('.tlc.tq').forEach(function(row){row.addEventListener('click',function(e){var c=e.target.closest('i');if(!c||!/v[1-5]/.test(c.className))return;
  var g=row.closest('.tlg'),h0=new Date(g.dataset.s.replace(' ','T')+':00Z').getTime()+(+c.dataset.k)*3600000,u0=h0-(+g.dataset.off||0)*60000,f=function(x){return new Date(x).toISOString().slice(0,16).replace('T',' ')};
  Tasks.focus('taskhour',JSON.stringify({a:f(u0),b:f(u0+3600000),k:row.dataset.t,host:f(h0)}))})});
+/* IN THIS REPORT: 'tasks: N ended in error or warning' opens the Tasks tab on those tasks; the other lines go to their block */
+$$('#inrep a.tkbad').forEach(function(a){a.addEventListener('click',function(e){if(!window.Tasks||TASKS.source!=='sosreport')return;e.preventDefault();Tasks.focus('taskbad')})});
 /* the status bar of the inferno theme: a number goes to where it comes from in the Report */
-$$('#hud a').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();var el=document.getElementById(a.getAttribute('href').slice(1));if(!el)return;
+$$('#hud a').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();if(a.classList.contains('tkbad')&&window.Tasks&&TASKS.source==='sosreport'){Tasks.focus('taskbad');return}   /* the tasks in error or warning: the Tasks tab, on those tasks */
+ var el=document.getElementById(a.getAttribute('href').slice(1));if(!el)return;
  tab('report');RV.reveal(el);if(el.classList.contains('quiet'))el.classList.add('open');var d=el.closest('details');if(d&&!d.open)d.open=true;
  el.scrollIntoView({block:'start'});el.classList.add('flash');setTimeout(function(){el.classList.remove('flash')},1600);setHash('#'+el.id)})});
 /* a row with no log to search (configuration files changed): an hour goes to that block in the Report, with the lines of that hour marked */
@@ -11501,8 +16681,10 @@ $$('.tlc.tb').forEach(function(row){row.addEventListener('click',function(e){var
  var d=b.closest('details');if(d&&!d.open)d.open=true;
  $$('.hl.tlhit').forEach(function(x){x.classList.remove('tlhit')});var hits=$$('.hl[data-h="'+hk+'"]',b);
  hits.forEach(function(x){x.classList.add('tlhit');var dd=x.closest('details');if(dd&&!dd.open)dd.open=true});
+ var isx=!!$('.dtx',b);if(isx&&hits.length<=3)hits.forEach(function(x){if(x.classList.contains('dtx'))DTX.toggle(x,true)});   /* package transactions: the hour's rows are marked, and opened when they are few */
  var m=$('.tlmsg',b);if(!m){m=document.createElement('div');m.className='tlmsg';var bh=$('.bh',b);bh.parentNode.insertBefore(m,bh.nextSibling)}
- m.textContent='from the timeline: '+hk+':00 to '+hk.slice(11)+':59 · '+(hits.length?hits.length+(hits.length===1?' file is':' files are')+' marked below':'no line of its own here: the files of that hour are among those rewritten by programs on their own (the last line), or past the lines shown');
+ m.textContent='from the timeline: '+hk+':00 to '+hk.slice(11)+':59 · '+(isx?(hits.length?hits.length+(hits.length===1?' transaction is':' transactions are')+' marked below'+(hits.length<=3?' and opened':': click one to open it'):'no transaction row of that hour among the lines shown'):
+  (hits.length?hits.length+(hits.length===1?' file is':' files are')+' marked below':'no line of its own here: the files of that hour are among those rewritten by programs on their own (the last line), or past the lines shown'));
  (hits[0]||b).scrollIntoView({block:'center'});b.classList.add('flash');setTimeout(function(){b.classList.remove('flash')},1600);setHash('#'+b.id)})});
 $$('.tlc.qable:not(.tq):not(.tb)').forEach(function(row){row.addEventListener('click',function(e){var c=e.target.closest('i');if(!c||!/v[1-5]/.test(c.className))return;
  var s0=row.closest('.tlg').dataset.s,t0=new Date(s0.replace(' ','T')+':00Z').getTime()+(+c.dataset.k)*3600000,f=function(x){return new Date(x).toISOString().slice(0,16).replace('T',' ')};
@@ -11516,11 +16698,13 @@ var IdP={stack:[],el:null,
   d.innerHTML='<div class="idh"><button type="button" class="btn2" id="idback" hidden>‹ back</button><b id="idt"></b><span class="gp" id="idk"></span>'+
    '<button type="button" class="btn2" id="idsrch" title="put this id in the search box, with every line that holds it">search every line</button><button type="button" class="tdx" id="idx" title="close (Esc)">✕</button></div><div class="idb" id="idb" tabindex="0"></div>';
   document.body.appendChild(d);var self=this;
-  $('#idx').onclick=function(){self.close()};$('#idback').onclick=function(){self.stack.pop();var p=self.stack.pop();if(p)self.open(p)};
+  $('#idx').onclick=function(){self.shut()};$('#idback').onclick=function(){if(history.state&&history.state.idp&&self.stack.length>1){history.back();return}self.stack.pop();var p=self.stack.pop();if(p)self.open(p)};
   $('#idsrch').onclick=function(){var id=self.stack[self.stack.length-1];self.close();if(id)searchFor(id,{cs:0})};
-  d.addEventListener('keydown',function(e){if(e.key==='Escape'){e.stopPropagation();self.close()}});
+  d.addEventListener('keydown',function(e){if(e.key==='Escape'){e.stopPropagation();self.shut()}});
   return this.el=d},
- open:function(id){if(!SERVE||!id)return;var d=this.box(),self=this;id=String(id).toLowerCase();if(this.stack[this.stack.length-1]!==id)this.stack.push(id);
+ open:function(id,nopush){if(!SERVE||!id)return;var d=this.box(),self=this;id=String(id).toLowerCase();if(this.stack[this.stack.length-1]!==id)this.stack.push(id);
+  if(!nopush&&!(history.state&&history.state.idp===id)){try{var y0=curTab()==='report'?{y:window.pageYOffset}:{};
+   history.replaceState(Object.assign({},history.state||{tab:curTab()},y0),'',location.hash||('#'+curTab()));history.pushState(Object.assign({tab:curTab(),idp:id},y0),'',location.hash||('#'+curTab()))}catch(e){}}
   d.classList.add('on');$('#idt').textContent=id;$('#idk').textContent=/^[0-9a-f]{8}$/.test(id)?'request':'id';$('#idback').hidden=this.stack.length<2;
   $('#idb').innerHTML='<div class="nc">looking through the logs…</div>';$('#idb').focus();
   fetch('/request?id='+encodeURIComponent(id)).then(function(r){return r.json()}).then(function(r){if(self.stack[self.stack.length-1]!==id)return;
@@ -11528,13 +16712,14 @@ var IdP={stack:[],el:null,
    var cut=r.stopped||r.unscanned?'the lookup stopped before every log was read'+(r.stopped?' ('+esc(r.stopped)+')':'')+': <b>search every line</b> reads them all':'';
    if(!h)h='<div class="nc">'+(cut||'no log in this report holds this id ('+(r.searched||0)+' files read)')+'</div>';
    else if(cut)h='<div class="nc gp">'+cut+'</div>'+h;
-   else if(r.kind!=='uuid'&&r.rows&&!r.rows.length)h='<div class="nc gp">not in production.log</div>'+h;
+   else if(r.kind!=='uuid'&&r.rows&&!r.rows.length)h='<div class="nc gp">'+(C620?'no line of the foreman container carries this id (Satellite 6.20 has no production.log)':'not in production.log')+'</div>'+h;
    $('#idb').innerHTML=h;Search.reqWire()}).catch(function(e){$('#idb').innerHTML='<div class="nc">'+esc(String(e))+'</div>'})},
  close:function(){if(this.el)this.el.classList.remove('on');this.stack=[]},
+ shut:function(){if(history.state&&history.state.idp)history.back();else this.close()},
  isOpen:function(){return !!(this.el&&this.el.classList.contains('on'))}};
 window.IdP=IdP;
 document.addEventListener('click',function(e){var gs=e.target.closest?e.target.closest('.gosec'):null;
- if(gs){e.preventDefault();tab('report');var se=document.getElementById(gs.dataset.sec);if(se){RV.reveal(se);se.scrollIntoView({block:'start'});setHash('#'+gs.dataset.sec)}return}
+ if(gs){e.preventDefault();tab('report');var se=document.getElementById(gs.dataset.sec);if(se){RV.reveal(se);se.scrollIntoView({block:'start'});navHash('#'+gs.dataset.sec)}return}
  var ps=e.target.closest?e.target.closest('.pbsearch'):null;
  if(ps){e.preventDefault();var fs=[];SIGS.forEach(function(x){if(x.pb===ps.dataset.pb&&x.u&&fs.indexOf(x.f)<0)fs.push(x.f)});if(!fs.length)return;
   $('#o_x').value='';searchFor(fs.map(function(f){return f.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}).join('|'),{cs:true,preset:'logs',back:{tab:'learn',id:'',title:'playbook: '+(PBS[ps.dataset.pb]||ps.dataset.pb)}});return}
@@ -11545,6 +16730,10 @@ document.addEventListener('click',function(e){var gs=e.target.closest?e.target.c
   var rows=(typeof PKI!=='undefined'&&PKI[pk.dataset.p])||[],d=document.createElement('span');d.className='pkd';
   d.innerHTML=rows.length?rows.map(function(r){return '<span><i>'+esc(r[0])+'</i> '+esc(r[1])+'</span>'}).join(''):'<span>the report records nothing more about this package</span>';
   ln.parentNode.insertBefore(d,ln.nextSibling);return}
+ var dx=e.target.closest?e.target.closest('.dtx'):null;
+ if(dx&&!e.target.closest('a,button,.uid,.rid,.kn')){e.preventDefault();DTX.toggle(dx);return}
+ var lt=e.target.closest?e.target.closest('.ltk'):null;
+ if(lt){e.preventDefault();e.stopPropagation();LTK.open(lt.dataset.t.split(','),'started by the request on that search line');return}
  var u=e.target.closest?e.target.closest('.uid'):null;
  if(u){e.preventDefault();e.stopPropagation();var tr=taskOf(u.dataset.id);if(tr){tab('tasks');Tasks.byId(String(tr.id))}else if(SERVE)IdP.open(u.dataset.id);return}
  var m=e.target.closest?e.target.closest('.ml,.rid,.qx'):null;if(m&&SERVE){e.preventDefault();var q=m.getAttribute('data-q');
@@ -11554,22 +16743,27 @@ document.addEventListener('click',function(e){var gs=e.target.closest?e.target.c
  if(b.classList.contains('cp'))copy(b.dataset.cmd,b);if(b.classList.contains('cpb'))copy(blockText(b.closest('.blk')),b);if(b.classList.contains('lr')){tab('learn');Learn.show(b.dataset.learn,'replace')}if(b.classList.contains('vw')&&window.Search){var pane=b.closest('.pane'),from=pane&&pane.dataset.pane!=='search'?pane.dataset.pane:null,at=from&&b.closest('[id]');
   var fr=from?{tab:from,id:at?at.id:'',title:(b.closest('.blk')&&$('.bh .t',b.closest('.blk'))||{}).textContent||''}:null;
   if(b.dataset.q){var sp=b.dataset.view;searchFor(b.dataset.q.indexOf('re:')===0?b.dataset.q.slice(3):msgRegex(b.dataset.q),{cs:1,only:sp.slice(0,sp.lastIndexOf(':')),view:sp,back:fr})}
-  else{tab('search');Search.view(b.dataset.view,fr)}}
+  else{var ip=b.closest('#idp'),iid=ip&&IdP.stack.length?IdP.stack[IdP.stack.length-1]:null;if(ip)IdP.close();   /* the id panel covers the viewer: close it, and let "back" reopen it */
+   tab('search');Search.view(b.dataset.view,fr);
+   if(iid&&!fr){var vk=$('#vback');if(Search.vstep){try{history.replaceState(Object.assign({},history.state,{idb:iid}),'',location.hash)}catch(e){}}   /* this step came from the panel: 'back' is one step back, which reopens it */
+    Search.idBack=iid;vk.hidden=false;if(vk.dataset.t===undefined)vk.dataset.t=vk.title;vk.title='back to the lines of '+iid;
+    vk.onclick=function(e){e.preventDefault();Search.unback();if(history.state&&history.state.idb===iid)history.back();else IdP.open(iid)}}}}
  if(b.classList.contains('kn'))Learn.sig(+b.dataset.sig);if(b.classList.contains('lk')){var inl=curTab()==='learn';tab('learn');if(b.dataset.rel!==undefined){Learn.show('decoder',inl?false:'replace');Dec.only(+b.dataset.rel);var dl=$('#declist');if(dl)dl.scrollIntoView({block:'start'})}else{Learn.show(b.dataset.card,inl?false:'replace');if(b.dataset.fold)Learn.open(b.dataset.fold)}}});
 /* keys */
 var blks=$$('.blk'),cur=-1;function vis(){return blks.filter(function(b){return b.offsetParent})}
-function setb(i){var v=vis();if(!v.length)return;i=Math.max(0,Math.min(v.length-1,i));blks.forEach(function(b){b.classList.remove('cur')});var b=v[i];b.classList.add('cur');cur=blks.indexOf(b);b.scrollIntoView({block:'start'});setHash('#'+b.id)}
+function setb(i){var v=vis();if(!v.length)return;i=Math.max(0,Math.min(v.length-1,i));blks.forEach(function(b){b.classList.remove('cur')});var b=v[i];b.classList.add('cur');cur=blks.indexOf(b);b.scrollIntoView({block:'start'});try{var hs=Object.assign({},history.state||{tab:'report'});delete hs.y;history.replaceState(hs,'','#'+b.id)}catch(e){}}
 function step(d){var v=vis(),i=v.indexOf(blks[cur]),r=i>=0?v[i].getBoundingClientRect():null;
  if(i<0||r.bottom<0||r.top>window.innerHeight){i=v.findIndex(function(b){return b.getBoundingClientRect().top>=60});if(i<0)i=v.length-1;setb(d>0?i:i-1);return}setb(i+d)}
 document.addEventListener('keydown',function(e){var tg=e.target.tagName;if(tg==='INPUT'||tg==='SELECT'||tg==='TEXTAREA'||e.ctrlKey||e.metaKey||e.altKey){if(e.key==='Escape')e.target.blur();return}
  if(e.target.closest&&e.target.closest('.sbox')&&e.key.length===1)return;   /* a key pressed on the search form's buttons is not a page shortcut */
  var on=$('.pane.on').dataset.pane;
  if(e.key==='/'){e.preventDefault();if(TONLY){var tf=$('#tfind');if(tf)tf.focus()}else if(SERVE){tab('search');setTimeout(function(){$('#q').focus()},0)}else $('#qtop').focus()}
- else if(e.key>='1'&&e.key<=($('#pane-learn')?'4':'3')){tab(['report','tasks','search','learn'][+e.key-1])}
+ else if(e.key>='1'&&e.key<=(RV.has('sys')?'5':$('#pane-learn')?'4':'3')){tab(['report','tasks','search','learn','system'][+e.key-1])}
  else if(e.key==='c')CZ.toggle();else if(e.key==='N')Notes.toggle();else if(e.key==='Escape'&&$('.pkd'))$$('.pkd').forEach(function(d){d.remove()});else if(e.key==='Escape'&&IdP.isOpen())IdP.close();else if(e.key==='Escape'&&Notes.isOpen())Notes.close();
  else if(on==='report'&&e.key==='p'&&cur>=0)Notes.block(blks[cur]);
  else if(on==='report'&&e.key==='j')step(1);else if(on==='report'&&e.key==='k')step(-1);else if(on==='report'&&e.key==='w')wrapToggle();
  else if(on==='report'&&e.key==='Y'&&cur>=0){var cb=$('.cpb',blks[cur]);if(cb)copy(blockText(blks[cur]),cb)}
+ else if(on==='search'&&window.Search&&e.key==='Escape'&&Search.viewOpen())Search.shut();
  else if(on==='search'&&window.Search&&(e.key==='n'||e.key==='p'))Search.step(e.key==='n'?1:-1);
  else if(on==='report'&&(e.key===']'||e.key==='[')){var vs=secs.filter(function(s){return s.offsetParent}),i=vs.findIndex(function(s){return s.getBoundingClientRect().top>70});if(i<0)i=vs.length;var n=e.key===']'?i:Math.max(0,i-2);if(vs[n])vs[n].scrollIntoView({block:'start'})}
  else if(on==='report'&&e.key==='o'&&RV.pane())RV.toggle();
@@ -11578,7 +16772,15 @@ var qt=$('#qtop');if(qt)qt.addEventListener('keydown',function(e){if(e.key==='En
 function sigHit(x,t){if(t.indexOf(x.f)<0)return false;if(!x.r)return true;try{if(!x.rc)x.rc=new RegExp(x.r);return t.split('\n').some(function(l){return l.indexOf(x.f)>=0&&x.rc.test(l)})}catch(e){return true}}
 function sigOf(text){var best=-1;for(var k=0;k<SIGS.length;k++){var x=SIGS[k];if(x.u&&sigHit(x,text)&&(best<0||x.f.length>SIGS[best].f.length||(x.r&&!SIGS[best].r&&x.f.length===SIGS[best].f.length)))best=k}return best}
 var Learn={cur:'home',show:function(){},sig:function(){},file:function(){},open:function(){}},Dec={only:function(){}},Plain={go:function(){}};
-document.addEventListener('click',function(e){var a=e.target.closest?e.target.closest('.gotab,.pll,.lfj'):null;if(!a)return;e.preventDefault();
+/* the map: what a box holds (services, known lines, playbooks) is shown in the strip under the map, where it covers no other box */
+function mapInfo(e){var b=e.target.closest?e.target.closest('.mb'):null;if(!b)return;var w=b.closest('.lmapw'),i=w&&$('.lmapi',w),t=$('.mtip',b);if(i&&t&&i.dataset.for!==b.style.left+b.style.top){i.dataset.for=b.style.left+b.style.top;i.innerHTML=t.innerHTML}}
+/* a playbook's steps: a click on a step shows or hides its files */
+document.addEventListener('click',function(e){var n=e.target.closest&&e.target.closest('.lps .pnode');if(n&&!e.target.closest('a,button'))n.classList.toggle('open')});
+/* the System report: its section links scroll inside it */
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('.sysnav a');if(!a)return;e.preventDefault();var s=document.getElementById('sys-'+a.dataset.sys);if(s)window.scrollTo(0,s.getBoundingClientRect().top+window.pageYOffset-148)});
+document.addEventListener('mouseover',mapInfo);document.addEventListener('focusin',mapInfo);
+document.addEventListener('click',function(e){var rb=e.target.closest?e.target.closest('.lprun'):null;if(rb){e.preventDefault();if(window.Run)Run.show(rb.dataset.cmd);return}
+ var a=e.target.closest?e.target.closest('.gotab,.pll,.lfj'):null;if(!a)return;e.preventDefault();
  if(a.classList.contains('gotab')){tab(a.dataset.tab);return}
  if(a.classList.contains('lfj')){Learn.file(a.dataset.lf);return}
  if($('#plin')){Learn.show('plain');$('#plin').value=a.dataset.pl;Plain.go();window.scrollTo(0,0)}});
@@ -11606,7 +16808,9 @@ var Tasks={done:false,res:{e:1,w:1,o:1,s:0},label:'',day:'',q:'',win:null,by:'er
  /* everything but the result filter: a time window from the Report, the find box, a label and a day */
  base:function(){var self=this,q=this.q.toLowerCase(),w=this.win,L=this.label,D=this.day;
   return TASKS.rows.filter(function(r){
-   if(w){var x=String((w.k==='ended'?r.ended:r.started)||'').slice(0,16);if(!(x>=w.a&&x<w.b&&(w.k!=='ended'||r.result==='error'||r.result==='warning')))return false}
+   if(w&&w.k==='bad'){if(r.result!=='error'&&r.result!=='warning')return false}   /* the Report's 'tasks: N ended in error or warning': the same rows it counted */
+   else if(w&&w.k==='set'){if(!w.ids[String(r.id)])return false}   /* the tasks a search's lines belong to: exactly those */
+   else if(w){var x=String((w.k==='ended'?r.ended:r.started)||'').slice(0,16);if(!(x>=w.a&&x<w.b&&(w.k!=='ended'||r.result==='error'||r.result==='warning')))return false}
    if(q&&self.text(r).indexOf(q)<0&&!(self.deep.q===q&&r.ext&&self.deep.set[r.ext]))return false;
    if(L&&r.label!==L)return false;if(D&&(r.started||'').slice(0,10)!==D)return false;return true})},
  /* what the find box looks through for one task: ids, label, the task's own name, error text and, when the page holds
@@ -11631,8 +16835,12 @@ var Tasks={done:false,res:{e:1,w:1,o:1,s:0},label:'',day:'',q:'',win:null,by:'er
  focus:function(kind,v){tab('tasks');this.init();this.kids=null;this.reset();this.closeDetail();
   this.win=null;if(kind==='task'){this.byId(v);return}this.label='';this.day='';this.q='';this.res={e:1,w:1,o:1,s:0};
   if(kind==='taskhour'){this.win=JSON.parse(v);this.res={e:1,w:1,o:1,s:1}}
+  if(kind==='taskbad'){this.win={k:'bad'};this.res={e:1,w:1,o:1,s:1};this.draw();return}   /* the list, also when it is one task */
+  if(kind==='taskset'){var S={};(v.ids||[]).forEach(function(i){S[String(i)]=1});this.win={k:'set',ids:S,n:Object.keys(S).length,what:v.what||''};this.res={e:1,w:1,o:1,s:1};   /* from Search: the tasks its lines belong to */
+   var set1=this.rows();if(set1.length===1)this.select(set1[0]);else this.draw();return}
   if(kind==='tasklabel'){var have={};TASKS.rows.forEach(function(r){have[r.label]=1});this.label=have[v]?v:(have[v.replace(/Actions::/g,'')]?v.replace(/Actions::/g,''):'');if(!this.label)this.q=v.replace(/Actions::/g,'')}
-  else if(kind==='taskday')this.day=v;else if(kind==='taskerr')this.q=v.replace(/\b(UUID|IP|HEX|N|TIME|DATE)\b.*$/,'').trim().slice(0,80);this.draw()},
+  else if(kind==='taskday')this.day=v;else if(kind==='taskerr')this.q=v.replace(/\b(UUID|IP|HEX|N|TIME|DATE)\b.*$/,'').trim().slice(0,80);
+  var one=this.win?this.rows():[];if(one.length===1)this.select(one[0]);else this.draw()},   /* a timeline cell that stands for one task opens that task */
  byId:function(id){var r=TASKS.rows.filter(function(x){return String(x.id)===id||String(x.id).indexOf(id)===0})[0];this.init();if(r)this.select(r)},
  /* show one task: widen the filters if they hide it, open its group, page down to it, open its details */
  select:function(r){if(this.rows().indexOf(r)<0){this.res={e:1,w:1,o:1,s:1};this.label='';this.day='';this.q='';this.win=null}
@@ -11665,23 +16873,26 @@ var Tasks={done:false,res:{e:1,w:1,o:1,s:0},label:'',day:'',q:'',win:null,by:'er
   bar+='<span class="thint">double-click one for only that result</span>';
   var LL={},DD={};all.forEach(function(r){LL[r.label]=(LL[r.label]||0)+1;var d=(r.started||'').slice(0,10);if(d)DD[d]=(DD[d]||0)+1});
   bar+='<span class="tgl">LABEL</span><select id="tlab" class="tsel"><option value="">any</option>'+Object.keys(LL).sort(function(a,b){return LL[b]-LL[a]}).map(function(l){return '<option value="'+esc(l)+'"'+(l===self.label?' selected':'')+'>'+esc(l)+' ('+LL[l]+')</option>'}).join('')+'</select>';
-  bar+='<span class="tgl">DAY</span><select id="tday" class="tsel"><option value="">any</option>'+Object.keys(DD).sort().reverse().map(function(d){return '<option value="'+d+'"'+(d===self.day?' selected':'')+'>'+d+' ('+DD[d]+')</option>'}).join('')+'</select>';
+  bar+='<span class="tgl"'+(TASKS.source==='sosreport'?' title="tasks are counted by the UTC day of their start, as the database stores it; the timeline counts host days, so its numbers for a day can differ">DAY (UTC)':'>DAY')+'</span><select id="tday" class="tsel"><option value="">any</option>'+Object.keys(DD).sort().reverse().map(function(d){return '<option value="'+d+'"'+(d===self.day?' selected':'')+'>'+d+' ('+DD[d]+')</option>'}).join('')+'</select>';
   bar+='<span class="tgl">GROUP</span>'+[['err','error text'],['label','label'],['day','day'],['none','none']].map(function(x){return '<button class="chip" data-by="'+x[0]+'" aria-pressed="'+(self.by===x[0])+'">'+x[1]+'</button>'}).join('');
   var rows=this.rows();
   $('#tbar').innerHTML=bar;
   /* status line */
   var hid=B.length-rows.length,G=this.by==='none'?null:this.groups(rows);
-  var s='<span>showing '+rows.length.toLocaleString()+' of '+all.length.toLocaleString()+' tasks</span>';
-  if(hid)s+='<span>· '+hid.toLocaleString()+' hidden by the result filter (<a href="#" id="tshowall">show</a>)</span>';
+  var s='<span>'+rows.length.toLocaleString()+' of '+all.length.toLocaleString()+' tasks</span>';
+  if(hid)s+='<span title="hidden by the result filter">· '+hid.toLocaleString()+' hidden (<a href="#" id="tshowall">show</a>)</span>';
   if(this.q&&this.deep.q===this.q.toLowerCase()&&this.deep.n){var dn=B.filter(function(r){return r.ext&&self.deep.set[r.ext]&&self.text(r).indexOf(self.deep.q)<0}).length;
    if(dn)s+='<span title="'+esc(this.deep.file)+'">· '+dn.toLocaleString()+' found by a name in their input or output</span>'}
-  if(G)s+='<span>· '+G.length+' group'+(G.length===1?'':'s')+' · <a href="#" id="texp">expand all</a> · <a href="#" id="tcol">collapse all</a></span>';
-  s+='<span>· <a href="#" id="tcopy" title="copy the ids of the '+rows.length+' tasks shown, one per line">copy '+rows.length.toLocaleString()+' ids</a></span>';
-  if(this.win)s+='<span class="tbn">'+(this.win.k==='ended'?'ended with error or warning':'started')+' '+esc(this.win.a)+'–'+esc(this.win.b.slice(11))+' UTC'+(this.win.host!==this.win.a?' ('+esc(this.win.host.slice(11))+' host time)':'')+' · <a href="#" id="twclr">show all tasks</a></span>';
-  s+='<span class="tsrc">'+esc(TASKS.source==='export'?'task export ':'sosreport ')+esc(TASKS.name||'')+(TASKS.collected?' · collected '+esc(TASKS.collected):'')+'</span>';
+  if(G)s+='<span>· '+G.length+' group'+(G.length===1?'':'s')+': <a href="#" id="texp" title="expand all groups">expand</a> · <a href="#" id="tcol" title="collapse all groups">collapse</a></span>';
+  s+='<span>· <a href="#" id="tcopy" title="copy the ids of the '+rows.length+' tasks shown, one per line">copy ids</a></span>';
+  if(this.win&&this.win.k==='bad')s+='<span class="tbn">the tasks with result error or warning, as the Report counts them · <a href="#" id="twclr">show all tasks</a></span>';
+  else if(this.win&&this.win.k==='set')s+='<span class="tbn">the '+(this.win.n===1?'task':this.win.n.toLocaleString()+' tasks')+' '+esc(this.win.what||'these search lines belong to')+' · <a href="#" id="twclr">show all tasks</a></span>';
+  else if(this.win)s+='<span class="tbn">'+(this.win.k==='ended'?'ended with error or warning':'started')+' '+(this.win.day?'on '+esc(this.win.day)+(this.win.host!==this.win.a?' host time ('+esc(this.win.a)+' – '+esc(this.win.b)+' UTC)':' UTC'):esc(this.win.a)+'–'+esc(this.win.b.slice(11))+' UTC'+(this.win.host!==this.win.a?' ('+esc(this.win.host.slice(11))+' host time)':''))+' · <a href="#" id="twclr">show all tasks</a></span>';
+  s+='<span class="tsrc" title="'+esc((TASKS.source==='export'?'task export ':'sosreport ')+(TASKS.name||''))+'">from '+(TASKS.source==='export'?esc(String(TASKS.name||'a task export').split('/').pop()):'the sosreport')+(TASKS.source==='sosreport'?' · <span class="tutc" title="started, ended and the DAY list are the database&#39;s own times, in UTC; the collection time and the timeline are host time">task times and days are UTC'+(TASKS.hostoff?' (host time is '+esc(TASKS.hostoff)+')':'')+'</span>':'')+(TASKS.collected?' · collected '+esc(String(TASKS.collected).slice(0,16))+(TASKS.source==='sosreport'?' host time':''):'')+($('#pane-learn')?' · <a href="#" class="lk" data-card="tasks" title="Learn: what a task is, and how the task tables fit together">how tasks work ›</a>':'')+'</span>';
   if(TASKS.fit)s+='<span class="tfit">'+esc(TASKS.fit)+'</span>';
-  if(EXPORTS.length)s+='<span>task exports found, check that one is this case\'s before loading it: '+EXPORTS.map(function(x){return '<a href="#" class="ldx" data-p="'+esc(x.p)+'" title="'+esc(x.p)+'">'+esc(x.p.split('/').pop())+'</a> <span class="gp">('+esc(x.where)+(x.when?', file dated '+esc(x.when):'')+')</span>'}).join(' · ')+'</span>';
-  if($('#pane-learn'))s+='<span><a href="#" class="lk" data-card="tasks" title="Learn: what a task is, and how the task tables fit together">how tasks work ›</a></span>';
+  if(EXPORTS.length){var MO=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],xs=EXPORTS.slice().sort(function(a,b){return String(b.when||'').localeCompare(String(a.when||''))});   /* newest first; the path and where it was found are in the tip */
+   s+='<span class="txl"><span class="txk">TASK EXPORTS</span>'+xs.map(function(x){var nm=x.p.split('/').pop(),sh=nm.replace(/^task-export-/,'').replace(/\.tar(\.[a-z]+)?$|\.tgz$|\.zip$/,''),m=/^\d{4}-(\d\d)-(\d\d)/.exec(x.when||'');
+    return '<a href="#" class="ldx" data-p="'+esc(x.p)+'" title="'+esc(x.p+' · '+x.where+(x.when?', file dated '+x.when:'')+' · click to load it in place of these tasks')+'">'+(m?esc(MO[+m[1]-1]+' '+m[2])+' <em>· ':'<em>')+esc(sh)+'</em></a>'}).join('')+'<span class="gp">click one to load it · check it&#39;s this case&#39;s</span></span>'}
   $('#tsum').innerHTML=s;fit();
   /* table */
   var sorth=function(k,t){return '<span class="srt'+(self.sort===k?' on':'')+'" data-s="'+k+'">'+t+(self.sort===k?(self.dir<0?' ▾':' ▴'):'')+'</span>'};
@@ -11720,9 +16931,10 @@ var Tasks={done:false,res:{e:1,w:1,o:1,s:0},label:'',day:'',q:'',win:null,by:'er
   $$('#tm .tr').forEach(function(b){b.onclick=function(){var r=byId[b.dataset.id];if(!r)return;self.task=r;$$('#tm .tr.cur').forEach(function(x){x.classList.remove('cur')});b.classList.add('cur');self.detail(r)}});
   $$('#tbar .ldx,#tsum .ldx').forEach(function(a){a.onclick=function(e){e.preventDefault();if(!SERVE)return;a.textContent='loading…';fetch('/load-export?path='+encodeURIComponent(a.dataset.p)).then(function(r){return r.json()}).then(function(d){if(d.error){a.textContent=d.error;return}d.collected=TASKS.collected;TASKS=d;EXPORTS=[];self.kids=null;self.task=null;self.label='';self.day='';self.closeDetail();redraw()})}});
   if(this.task&&rows.indexOf(this.task)>=0)this.detail(this.task);else{this.task=null;this.closeDetail()}},
+ shut:function(){if(history.state&&history.state.tp)history.back();else this.closeDetail()},
  closeDetail:function(){var d=$('#td');if(d){d.classList.remove('on');d.innerHTML=''}if(this.task){this.task=null;$$('#tm .tr.cur').forEach(function(x){x.classList.remove('cur')})}if(curTab()==='tasks'&&/^#tasks\//.test(location.hash))setHash('#tasks')},
- detail:function(t){var self=this,K=this.children(),byId={};TASKS.rows.forEach(function(r){byId[r.id]=r});if(curTab()==='tasks')setHash('#tasks/'+encodeURIComponent(t.id));
-  var d='<div class="tdh" style="display:flex;gap:10px;align-items:baseline"><b>task '+esc(String(t.id).slice(0,12))+'</b><span style="color:var(--dim)">'+esc(t.label)+'</span><button type="button" class="btn2 tdpin" title="pin this task to your notes">pin</button><button type="button" class="tdx" title="close (Esc)">✕</button>'+(SERVE&&t.src?'<a href="#" class="vw" data-view="'+esc(t.src+':'+t.ln)+'" style="margin-left:auto;font-size:12px">'+(TASKS.source==='export'?'original HTML':'row in '+esc(t.src.split('/').pop()))+' ›</a>':'')+'</div>';
+ detail:function(t){var self=this,K=this.children(),byId={};TASKS.rows.forEach(function(r){byId[r.id]=r});if(curTab()==='tasks')navHash('#tasks/'+encodeURIComponent(t.id),{tp:!/^#tasks\//.test(location.hash)});
+  var d='<div class="tdh" style="display:flex;gap:10px;align-items:baseline"><b>task '+esc(String(t.id).slice(0,12))+'</b><span style="color:var(--dim)">'+esc(t.label)+'</span><button type="button" class="btn2 tdpin" title="pin this task to your notes">pin</button>'+(SERVE&&t.src?'<a href="#" class="vw" data-view="'+esc(t.src+':'+t.ln)+'" style="margin-left:auto;font-size:12px">'+(TASKS.source==='export'?'original HTML':'row in '+esc(t.src.split('/').pop()))+' ›</a>':'')+'<button type="button" class="tdx" title="close (Esc)">✕</button></div>';
   d+='<div class="kv"><span>label</span><span>'+esc(t.label)+'</span><span>state</span><span>'+esc(t.state)+' / '+esc(t.result)+'</span><span>started</span><span>'+esc(t.started)+'</span><span>ended</span><span id="tend">'+esc(t.ended||'—')+'</span><span>took / age</span><span id="ttook">'+esc(this.dur(t)||'—')+'</span><span>id</span><span id="tidv" style="overflow-wrap:anywhere">'+esc(t.id)+' <button type="button" class="cp mini" data-cmd="'+esc(t.id)+'">copy</button></span>'+(t.req?reqKV(t.req):'');
   var tpb=null;Object.keys(TASKPB||{}).forEach(function(k){if(!tpb&&TASKPB[k].some(function(x){return t.label.indexOf(x.replace(/^Actions::/,''))>=0||('Actions::'+t.label).indexOf(x)>=0}))tpb=k});
   if(tpb&&PBT[tpb]&&$('#pane-learn'))d+='<span>playbook</span><span><a href="#learn/pb-'+tpb+'" class="lk" data-card="pb-'+tpb+'">'+esc(PBS[tpb]||PBT[tpb])+' ›</a></span>';
@@ -11742,47 +16954,96 @@ var Tasks={done:false,res:{e:1,w:1,o:1,s:0},label:'',day:'',q:'',win:null,by:'er
   d+='<div class="lbl" style="padding:6px 0 0;border-top:1px solid var(--line)">LOGS AROUND THIS TASK</div>';
   if(!t.started)d+='<div class="gp">no start time recorded</div>';
   else if(TONLY)d+='<div class="gp">a task export holds no logs: open it together with the sosreport to find '+esc(t.started)+' in them</div>';
+  else if(SERVE&&C620)d+='<div id="around"><a href="#" id="afind">find this task&#39;s lines ('+esc(t.started)+(TASKS.source==='sosreport'?' UTC':'')+') in '+esc(C620)+' …</a></div><div class="gp">Satellite 6.20 has no production.log: the task&#39;s ids are looked for first, then its start time. The database stores task times in UTC; the journal is written in the host&#39;s local time, so the time is shifted by the offset sos recorded</div>';
   else if(SERVE)d+='<div id="around"><a href="#" id="afind">find '+esc(t.started)+(TASKS.source==='sosreport'?' UTC':'')+' in production.log, proxy.log, messages …</a></div><div class="gp">the database stores task times in UTC; logs are written in the host&#39;s local time, so the time is shifted by the offset sos recorded</div>';
+  else if(C620){d+='<pre class="out">grep -n -e \''+esc(t.id)+'\''+(t.ext?' -e \''+esc(t.ext)+'\'':'')+' var/log/messages sos_commands/logs/journalctl_--no-pager sos_commands/foreman/journalctl_--no-pager_--unit_* | head</pre><div class="gp">Satellite 6.20 has no production.log: the task&#39;s lines carry its id and its execution plan id · sosview-lite serve jumps there in the viewer</div>'}
   else{var dd=t.started,mo=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+dd.slice(5,7)-1],day=+dd.slice(8,10);
    d+='<pre class="out">grep -n \'^'+esc(dd.slice(0,10))+'T'+esc(dd.slice(11,16))+'\' var/log/foreman/production.log | head -3\ngrep -n \'^'+mo+' '+(day<10?' ':'')+day+' '+esc(dd.slice(11,16))+'\' var/log/messages | head -3</pre><div class="gp">sosview-lite serve jumps there in the viewer</div>'}
   var live='hammer task info --id '+t.id+(t.state==='paused'||this.open(t)?"\nforeman-rake foreman_tasks:cleanup TASK_SEARCH='id = "+t.id+"' STATES='"+t.state+"' NOOP=true VERBOSE=true":'');
   d+='<div class="lbl" style="padding:6px 0 0;border-top:1px solid var(--line);display:flex">ON THE LIVE SATELLITE<button type="button" class="cp mini" style="margin-left:auto" data-cmd="'+esc(live)+'">copy</button></div><pre class="out" style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(live)+'</pre>';
   $('#td').innerHTML=d;$('#td').classList.add('on');TaskFull.load(t);$('#td .tdpin').onclick=function(){Notes.task(t)};
-  $('#td').scrollTop=0;$('#td .tdx').onclick=function(){self.closeDetail()};
+  $('#td').scrollTop=0;$('#td .tdx').onclick=function(){self.shut()};
   if(LOGS&&t.error){var tid=t.id;fetch('/errwhere?q='+encodeURIComponent((t.eraw||t.error).slice(0,400))).then(function(r){return r.json()}).then(function(w){if(!self.task||self.task.id!==tid||!$('#ewhere'))return;
    if(w.error){$('#ewhere').textContent=w.error;return}
    $('#ewhere').className='ewh';$('#ewhere').innerHTML=w.logs.map(function(x){var span=x.span?'<span class="z">log covers '+esc(x.span)+'</span>':'';
     if(!x.n)return '<span class="z">'+esc(x.name)+'</span><span class="z">0</span>'+span;
     return '<a href="#" class="vw" data-view="'+esc(x.file+':'+x.line)+'" data-q="'+esc('re:'+w.pattern)+'" title="open the newest of these lines; the search lists the others">'+esc(x.name)+'</a><span>'+x.n.toLocaleString()+' line'+(x.n===1?'':'s')+'</span><span class="z">'+esc(x.when)+(span?' · '+span.replace(/<[^>]+>/g,''):'')+'</span>'}).join('')+'<span class="z" style="grid-column:1/-1">the error text with numbers as wildcards: '+esc(w.text)+'</span>'})}
   $$('#td .tsel').forEach(function(a){a.onclick=function(e){e.preventDefault();var r=byId[a.dataset.id];if(r)self.select(r)}});
-  if($('#afind'))$('#afind').onclick=function(e){e.preventDefault();$('#around').textContent='looking…';fetch('/around?when='+encodeURIComponent(t.started)+(TASKS.source==='sosreport'?'&utc=1':'')).then(function(r){return r.json()}).then(function(a){
+  if($('#afind'))$('#afind').onclick=function(e){e.preventDefault();$('#around').textContent='looking…';fetch('/around?when='+encodeURIComponent(t.started)+(TASKS.source==='sosreport'?'&utc=1':'')+(C620?'&id='+encodeURIComponent(t.id):'')).then(function(r){return r.json()}).then(function(a){
    if(a.error){$('#around').textContent=a.error;return}
+   if(a.c620){$('#around').innerHTML=around620(a);return}
    $('#around').innerHTML=(a.shift?'<div class="gp">'+esc(a.shift)+'</div>':'')+(a.files.length?a.files.map(function(f){if(f.error)return '<div class="gp">'+esc(f.file)+': '+esc(f.error)+'</div>';
     var nm=esc(f.file.split('/').pop()),cov=' <span class="gp">· log covers '+esc(f.first)+' → '+esc(f.last)+'</span>';
     if(f.pos==='before')return '<div>'+nm+' <span class="gp">starts after this time:</span> <a href="#" class="vw" data-view="'+esc(f.file+':1')+'">first line</a>'+cov+'</div>';
     if(f.pos==='after')return '<div>'+nm+' <span class="gp">ends before this time:</span> <a href="#" class="vw" data-view="'+esc(f.file+':'+f.total)+'">last line</a>'+cov+'</div>';
     return '<div><a href="#" class="vw" data-view="'+esc(f.file+':'+f.line)+'">'+nm+' line '+f.line.toLocaleString()+'</a> <span class="gp">first line at or after '+esc(a.when)+' is at '+esc(f.at||'?')+'</span>'+cov+'</div>'}).join(''):'<div class="gp">none of these logs are in this sosreport</div>')})}}};
+/* Satellite 6.20: where a task's lines are. The logs that hold its ids come first, each link opening the first of
+   those lines; a log that covers the time without such a line opens its first Foreman or Dynflow line and says so;
+   the logs that do not reach back to the time are one dim line without links. */
+function around620(a){var n3=function(n){return Number(n).toLocaleString()},nm=function(f){return f.file==='sos_commands/logs/journalctl_--no-pager'?'the full journal':f.file==='var/log/messages'?'var/log/messages':f.file.split('/').pop().replace(/^journalctl_--no-pager_--unit_/,'journal of ').replace(/_--unit_/g,', ').replace(/_(\.service|,|$)/g,'@$1')},
+  cov=function(f){return f.first?' <span class="gp">· '+(f.span?'its '+esc(f.span)+' cover ':'this log covers ')+esc(f.first)+' → '+esc(f.last)+'</span>':''},
+  vw=function(f,ln,tx){return '<a href="#" class="vw" data-view="'+esc(f.file+':'+ln)+'">'+tx+'</a>'},pl=function(n,one,many){return n===1?one:many},
+  idw=[a.ids&&a.ids.task?'id':'',a.ids&&a.ids.plan?'execution plan id':''].filter(function(x){return x}).join(' or '),rq=a.ids&&a.ids.req?a.ids.req:'',
+  F=a.files||[],h=a.shift?'<div class="gp">'+esc(a.shift)+'</div>':'',by={};
+  F.forEach(function(f){var c=f.error?'err':f.cat||'plain';(by[c]=by[c]||[]).push(f)});
+  var dim=function(c,head,item){var L=by[c]||[];if(L.length)h+='<div class="gp a6dim">'+L.length+' '+head(L.length)+': '+L.map(item).join(', ')+'</div>'};
+  if(a.none)h+='<div class="a6none">'+esc(a.none)+'</div>';
+  (by.hit||[]).forEach(function(f){var x='<div class="a6hit">';
+   if(f.own){x+=vw(f,f.ownline,esc(nm(f))+' line '+n3(f.ownline))+' <span class="gp">'+pl(f.own,'the one line that carries','the first of '+n3(f.own)+' lines that carry')+' this task&#39;s '+idw+(f.ownat?' · at '+esc(f.ownat):'')+'</span>';
+    if(f.req)x+=' <span class="gp">· '+n3(f.req)+' more '+pl(f.req,'carries','carry')+' the id of its request '+esc(rq)+', from</span> '+vw(f,f.reqline,'line '+n3(f.reqline))}
+   else x+=vw(f,f.reqline,esc(nm(f))+' line '+n3(f.reqline))+' <span class="gp">no line carries this task&#39;s '+(idw||'id')+'; '+n3(f.req)+' '+pl(f.req,'line carries','lines carry')+' the id of its request '+esc(rq)+' (every task of that request shares it): this is the first of them at or after the task&#39;s start'+(f.reqat?' · at '+esc(f.reqat):'')+'</span>';
+   h+=x+cov(f)+'</div>'});
+  (by.fb||[]).forEach(function(f){h+='<div class="a6fb">'+vw(f,f.fb,esc(nm(f))+' line '+n3(f.fb))+' <span class="gp">no line of this log carries this task&#39;s ids ('+[idw,rq?'request '+esc(rq):''].filter(function(x){return x}).join(', ')+'): this is its first Foreman or Dynflow line at or after '+esc(a.when)+(f.fbat?' · at '+esc(f.fbat):'')+'</span>'+cov(f)+'</div>'});
+  dim('req',function(n){return pl(n,'more log holds','more logs hold')+' lines of its request '+esc(rq)+' only (every task of that request shares the id)'},function(f){return esc(nm(f))+' ('+n3(f.req)+' '+pl(f.req,'line','lines')+', '+vw(f,f.reqline,'line '+n3(f.reqline))+')'});
+  dim('noid',function(n){return pl(n,'more log has','more logs have')+' Foreman or Dynflow lines at this time, none with this task&#39;s ids'},function(f){return esc(nm(f))+' ('+vw(f,f.fb,'line '+n3(f.fb))+')'});
+  dim('gap',function(n){return pl(n,'log spans','logs span')+' this time but '+pl(n,'has','have')+' no Foreman or Dynflow line near it'},function(f){return esc(nm(f))+(f.fb?' (the next one: '+vw(f,f.fb,'line '+n3(f.fb))+', '+esc(f.fbat)+')':'')});
+  dim('plain',function(n){return pl(n,'log covers','logs cover')+' this time but '+pl(n,'holds','hold')+' no line with this task&#39;s ids'},function(f){return esc(nm(f))+' ('+vw(f,f.line,'line '+n3(f.line))+')'});
+  /* the logs that do not hold the time: one dim line, no links */
+  var off=(by.before||[]).concat(by.after||[],by.empty||[]);
+  if(off.length)h+='<div class="gp a6dim">'+off.length+' '+pl(off.length,'log does','logs do')+' not '+((by.after||[]).length||(by.empty||[]).length?'hold':'reach back to')+' this time: '+off.map(function(f){return esc(nm(f))+(f.cat==='before'?' (starts '+esc(f.first)+')':f.cat==='after'?' (ends '+esc(f.last)+')':' (no dated line)')}).join(', ')+'</div>';
+  (by.err||[]).forEach(function(f){h+='<div class="gp">'+esc(f.file)+': '+esc(f.error)+'</div>'});
+  if(!F.length)h+='<div class="gp">none of these logs are in this sosreport</div>';
+  return h}
 window.Tasks=Tasks;
-document.addEventListener('keydown',function(e){if(e.key==='Escape'&&curTab()==='tasks'&&$('#td.on')&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))Tasks.closeDetail()});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&curTab()==='tasks'&&$('#td.on')&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName))Tasks.shut()});
 /* search (serve only) */
 /* a Rails request id ([I|app|1a2b3c4d]) is a link: it searches the logs for that request */
 /* the request that started the task: its id is what the task's own log lines carry ([E|bac|1a2b3c4d]) */
 function reqKV(full){var r8=String(full).slice(0,8).toLowerCase();
   return '<span>request</span><span id="treq">'+(LOGS?'<a href="#" class="rid" data-q="'+esc(r8)+'" title="'+esc(full)+': the web or API call that started this task; its lines and the task\'s own lines carry '+esc(r8)+'">'+esc(r8)+'</a>':
    '<span title="'+esc(full)+': the task\'s own log lines carry '+esc(r8)+', as in [E|bac|'+esc(r8)+']">'+esc(r8)+'</span>')+' <button type="button" class="cp mini" data-cmd="'+esc(r8)+'">copy</button></span>'}
+/* a search result line that carries a task's id: the server names the ids it found on the whole line (group.tk, "file:line" -> ids;
+   '~1a2b3c4d' stands for every task that stores that request id); the task table on this page says which tasks they are */
+var LTK={src:null,req:{},own:{},memo:{},
+ rows:function(ids){var T=(typeof TASKS!=='undefined'&&TASKS&&TASKS.rows)||[],self=this;
+  if(this.src!==T){this.src=T;this.req={};this.own={};this.memo={};T.forEach(function(r){self.own[String(r.id)]=r;var q=String(r.req||'').slice(0,8).toLowerCase();if(q.length===8)(self.req[q]=self.req[q]||[]).push(r)})}
+  var key=(ids||[]).join(',');if(this.memo[key])return this.memo[key];var out=[],seen={};
+  (ids||[]).forEach(function(id){var rs=id.charAt(0)==='~'?(self.req[id.slice(1)]||[]):(self.own[id]?[self.own[id]]:[]);
+   rs.forEach(function(r){if(!seen[r.id]){seen[r.id]=1;out.push(r)}})});
+  return this.memo[key]=out},
+ /* the link on a result line: 'task ›' (one task: it opens), 'N tasks ›' (a request that started several: the Tasks tab on exactly those) */
+ link:function(g,spec){var ids=g&&g.tk&&g.tk[spec];if(!ids)return '';var rs=this.rows(ids);if(!rs.length)return '';var r=rs[0],byreq=ids[0].charAt(0)==='~';
+  var tip=rs.length===1?'open the task this line belongs to: '+(r.label||'task')+' · started '+(r.started||'?')+' · '+(r.result||r.state||'')+(byreq?' (the line carries the id of the request that started it)':' (the line carries its task id or its execution plan id)')
+   :'this line carries the id of a request that started '+rs.length+' tasks: open exactly those in the Tasks tab';
+  return '<span class="ltk" data-t="'+esc(ids.join(','))+'" title="'+esc(tip)+'">'+(rs.length===1?'task':rs.length.toLocaleString()+' tasks')+' ›</span>'},
+ open:function(ids,what){var rs=this.rows(ids);if(!rs.length)return;if(rs.length===1){tab('tasks');Tasks.byId(String(rs[0].id));return}
+  Tasks.focus('taskset',{ids:rs.map(function(r){return String(r.id)}),what:what||''})}};
 function rids(h){if(!LOGS)return h;var a=function(id,rest){return '<span class="rid" data-q="'+id+'" title="follow request '+id+' through every log">'+id+'</span>'+(rest||'')};
  /* the smart proxy's '<time> <id> [I]' (the colouriser links the others); a Rails id of other than 8 characters */
  return h.replace(/\|([0-9a-f]{4,7}|[0-9a-f]{9,16})\]/g,function(m,id){return '|'+a(id)+']'})
   .replace(/^((?:<span class="cz-ts">[^<]*<\/span>|[^\s<]+)\s+)([0-9a-f]{8})( \[[A-Z]\] )/,function(m,p,id,rest){return p+a(id,rest)})}
-if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ctl:null,tick:null,hits:{},order:{},famOf:{},vfile:null,vline:0,
+if(SERVE){var S=window.Search={inited:false,mcache:{},mop:{},muted:{},viewMode:'msg',msort:'last',fams:[],off:{},fopen:{},counts:{},ctl:null,tick:null,hits:{},order:{},famOf:{},vfile:null,vline:0,
  init:function(){if(this.inited)return;this.inited=true;this.recent();var self=this;$('#preset').onchange=function(){self.loadFiles()};$('#o_dup').onchange=function(){self.loadFiles()};this.ready=this.loadFiles();
   $('#sf').onsubmit=function(e){e.preventDefault();self.run()};
   /* after choosing a mode the next keys are the search text, not page shortcuts (c would turn the colours off) */
   $$('#smode button').forEach(function(b){b.onclick=function(){self.setMode(b.dataset.m);$('#q').focus();if($('#q').value.trim())self.run()}});if(!this.mode)this.setMode('re');
   $('#o_near').onchange=function(){if(self.mode==='aw'&&$('#q').value.trim())self.run()};$('#sstop').onclick=function(){if(self.ctl)self.ctl.abort()};$('#vprev').onclick=function(){self.step(-1)};$('#vnext').onclick=function(){self.step(1)};
-  $$('.quick .chip').forEach(function(b){b.onclick=function(){$('#q').value=b.dataset.q;$('#o_cs').checked=b.dataset.cs==='1';$('#o_ww').checked=false;Search.setMode('re');$('#o_x').value=b.dataset.x||'';
-   $$('.quick .chip').forEach(function(c){c.setAttribute('aria-pressed',c===b?'true':'false')});self.run()}});
-  $('#q').addEventListener('input',function(){$$('.quick .chip').forEach(function(c){c.setAttribute('aria-pressed','false')})});
+  var qm=$('#qkm'),qb=$('#qkb'),qshut=function(){qm.hidden=true;qb.setAttribute('aria-expanded','false')};
+  qb.onclick=function(e){e.stopPropagation();qm.hidden=!qm.hidden;qb.setAttribute('aria-expanded',qm.hidden?'false':'true')};document.addEventListener('click',function(e){if(!qm.hidden&&!e.target.closest('.qk'))qshut()});
+  $$('.qkm .chip').forEach(function(b){b.onclick=function(){qshut();if(b.dataset.home){$('#q').value='';self.last=null;self.home();return}$('#q').value=b.dataset.q;$('#o_cs').checked=b.dataset.cs==='1';$('#o_ww').checked=false;Search.setMode('re');$('#o_x').value=b.dataset.x||'';self.run()}});
+  $('#vclose').onclick=function(){self.shut()};
+  try{this.muted=JSON.parse(store(this.muteKey())||'{}')||{}}catch(e){this.muted={}}
+  if(!$('#q').value.trim()&&!this.last)this.home();
   ['o_from','o_to','o_x'].forEach(function(id){$('#'+id).addEventListener('input',function(){self.act()})});
   $('#vwide').onclick=function(){var v=$('#sview');if(v.dataset.w!==undefined){v.style.width=v.dataset.w;delete v.dataset.w}else{v.dataset.w=v.style.width;v.style.width=Math.round(room(v))+'px'}};
   $('#vpin').onclick=function(){var row=self.vfile&&(document.getElementById('v'+self.vline)||$('#vb .cur'));if(!row)return;var tx=row.textContent.replace(/^\d+/,'').replace(/\?$/,'');Notes.line(self.vfile,+row.id.slice(1),tx)};
@@ -11791,17 +17052,23 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
  hashOf:function(){var q=$('#q').value.trim(),a=['q='+encodeURIComponent(q),'in='+$('#preset').value];if($('#o_cs').checked)a.push('cs=1');if($('#o_ww').checked)a.push('ww=1');if(this.mode&&this.mode!=='re')a.push('m='+this.mode);if(this.mode==='aw'&&$('#o_near').checked)a.push('near=req');
   if($('#o_x').value.trim())a.push('x='+encodeURIComponent($('#o_x').value.trim()));if($('#o_ctx').value!=='1')a.push('ctx='+$('#o_ctx').value);
   if($('#o_from').value.trim())a.push('from='+encodeURIComponent($('#o_from').value.trim()));if($('#o_to').value.trim())a.push('to='+encodeURIComponent($('#o_to').value.trim()));
+  if(this.viewMode==='lines')a.push('vm=lines');if(this.msort==='n')a.push('ms=n');
   if(this.vfile)a.push('v='+encodeURIComponent(this.vfile+':'+this.vline));return '#search?'+a.join('&')},
  fromHash:function(h){var i=h.indexOf('?');if(i<0)return;var P={};h.slice(i+1).split('&').forEach(function(kv){var j=kv.indexOf('=');if(j>0)P[kv.slice(0,j)]=decodeURIComponent(kv.slice(j+1))});
   this.init();if(P['in']&&$('#preset').value!==P['in']){$('#preset').value=P['in'];this.ready=this.loadFiles()}
   $('#q').value=P.q||'';$('#o_cs').checked=P.cs==='1';$('#o_ww').checked=P.ww==='1';this.setMode(P.m||'re');$('#o_near').checked=P.near==='req';$('#o_x').value=P.x||'';$('#o_ctx').value=P.ctx||'1';$('#o_from').value=P.from||'';$('#o_to').value=P.to||'';
-  this.pendingView=P.v||null;this.act();if(P.q)this.run();else if(P.v)this.view(P.v)},
+  this.viewMode=P.vm==='lines'?'lines':'msg';this.msort=P.ms==='n'?'n':'last';
+  this.pendingView=P.v||null;this.act();
+  if(P.q&&this.last&&this.doneKey&&this.doneKey===('#'+h).replace(/&(v|vm|ms)=[^&]*/g,'')){this.pendingView=null;this.show(this.last,this.lastPat);if(P.v)this.view(P.v);else if(this.viewOpen())this.closeView()}
+  else if(P.q)this.run();else{this.home();if(P.v)this.view(P.v)}},
  loadFiles:function(){var self=this;return fetch('/files?preset='+encodeURIComponent($('#preset').value)+'&dup='+($('#o_dup').checked?1:0)).then(function(r){return r.json()}).then(function(d){self.fams=d.families||[];self.off={};self.fopen={};self.counts={};self.drawFiles()})},
  drawFiles:function(){var self=this,c=this.counts,box=$('#sfiles'),top=box.scrollTop;
   var h='<div class="lbl" style="display:flex;gap:10px"><span>FILES, LARGEST FIRST</span><a href="#" class="fa" data-a="all" title="tick every file">all</a><a href="#" class="fa" data-a="none" title="untick every file">none</a><span style="margin-left:auto">hits</span></div>';
   h+=this.fams.map(function(f,i){var mem=f.members,multi=mem.length>1,on=mem.filter(function(m){return !self.off[m.path]}).length,k=multi?f.key:mem[0].path,sl=k.lastIndexOf('/'),dir=k.slice(0,sl+1).replace(/^(var\/log\/|sos_commands\/)/,''),base=k.slice(sl+1);
     var tip=multi?f.key+'\n'+mem.length+' files, oldest first: '+mem[0].path.split('/').pop()+' … '+mem[mem.length-1].path.split('/').pop():k;
-    var r='<label class="fam'+(on?'':' off')+'" title="'+esc(tip)+'"><input type="checkbox" data-f="'+i+'"'+(on?' checked':'')+'><span class="nm"><span>'+esc(base)+'</span><span>'+esc((dir?dir+' · ':'')+f.size+(multi?' · '+mem.length+' files':'')+(!multi&&mem[0].note?' · '+mem[0].note:''))+'</span></span><button type="button" class="fo" data-o="'+i+'" title="tick this log and untick the rest">only</button><span class="c">'+(c[f.key]===undefined?'':c[f.key].toLocaleString())+'</span></label>';
+    /* 6.20: a unit's journal file is shown by its unit ('journal of foreman.service'): the file name is long and all of them start the same; the full path is the tooltip */
+    var shown=C620&&/^journalctl_--no-pager_--unit_/.test(base)?'journal of '+base.replace(/^journalctl_--no-pager_--unit_/,'').replace(/_--unit_/g,', ').replace(/_(\.service|,|$)/g,'@$1'):base;
+    var r='<label class="fam'+(on?'':' off')+'" title="'+esc(tip)+'"><input type="checkbox" data-f="'+i+'"'+(on?' checked':'')+'><span class="nm"><span title="'+esc(tip)+'">'+esc(shown)+'</span><span title="'+esc(tip)+'">'+esc((dir?dir+' · ':'')+f.size+(multi?' · '+mem.length+' files':'')+(!multi&&mem[0].note?' · '+mem[0].note:''))+'</span></span><button type="button" class="fo" data-o="'+i+'" title="tick this log and untick the rest">only</button><span class="c">'+(c[f.key]===undefined?'':c[f.key].toLocaleString())+'</span></label>';
     if(multi){r+='<button type="button" class="fx" data-f="'+i+'">'+(self.fopen[i]?'▾ hide':'▸ show')+' the '+mem.length+' files'+(on<mem.length?' · '+on+' ticked':'')+'</button>';
      if(self.fopen[i])r+='<div class="mem">'+mem.map(function(m){return '<label class="'+(self.off[m.path]?'off':'')+'" title="'+esc(m.path)+'"><input type="checkbox" data-p="'+esc(m.path)+'"'+(self.off[m.path]?'':' checked')+'><span class="nm"><span>'+esc(m.path.split('/').pop())+'</span><span>'+esc(m.size+(m.note?' · '+m.note:''))+'</span></span><span class="c">'+(c[m.path]===undefined?'':c[m.path].toLocaleString())+'</span></label>'}).join('')+'</div>'}
     return r}).join('')||'<div class="nc">no files in this group</div>';
@@ -11827,8 +17094,8 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
  reqCard:function(d,panel){var more=(d&&d.more)||[],pt=(d&&d.pulp&&d.pulp.rows)||[];if(!d||d.error||((!d.rows||!d.rows.length)&&!more.length&&!pt.length))return '';
   var below=panel?'':', every line in the results below',uu=d.kind==='uuid';
   var secs=d.ms!==null&&d.ms!==undefined?(d.ms/1000).toFixed(1)+' s':'',h='<div class="reqc">'+(panel?'':'<div class="lbl">REQUEST · the lines that carry this id, in each log&#39;s order</div>');
-  if(d.rows.length)h+='<div class="rh"><b>'+esc(panel?d.file.split('/').pop():d.id)+'</b><span>'+(panel?'':esc(d.file.split('/').pop())+' · ')+esc(d.first)+(d.last!==d.first?' → '+esc(d.last.slice(11)):'')+(secs?' · answered in '+secs:'')+' · '+d.lines.toLocaleString()+' line'+(d.lines===1?'':'s')+(d.bt?', '+d.bt.toLocaleString()+' of them backtrace':'')+'</span></div>';
-  else if(!panel)h+='<div class="rh"><b>'+esc(d.id)+'</b><span>not in production.log</span></div>';
+  if(d.rows.length)h+='<div class="rh"><b>'+esc(panel?d.file.split('/').pop():d.id)+'</b><span>'+(panel?'':esc(d.file.split('/').pop())+' · ')+(d.journal?'the foreman container&#39;s lines, host time · ':'')+esc(d.first)+(d.last!==d.first?' → '+esc(d.last.slice(11)):'')+(secs?' · answered in '+secs:'')+' · '+d.lines.toLocaleString()+' line'+(d.lines===1?'':'s')+(d.bt?', '+d.bt.toLocaleString()+' of them backtrace':'')+'</span></div>';
+  else if(!panel)h+='<div class="rh"><b>'+esc(d.id)+'</b><span>'+(C620?'no line of the foreman container carries this id':'not in production.log')+'</span></div>';
   d.rows.forEach(function(r){h+='<div class="rr'+(r.k==='error'?' e':r.k==='warning'?' w':r.k==='note'?' n':'')+'"><span class="rt">'+esc(r.t)+'</span><span class="rk">'+esc(r.k==='note'?'':r.k)+'</span><span class="rv">'+CZ.line(r.v)+' <a href="#" class="vw gp" data-view="'+esc(r.rel+':'+r.n)+'" title="open the log at this line">line '+r.n.toLocaleString()+' ›</a></span></div>';
    if(r.bt)h+='<div class="rbt">backtrace, '+r.bt+' line'+(r.bt===1?'':'s')+(r.frame?' · first line from Foreman or Katello code: <b>'+esc(r.frame)+'</b>':'')+'</div>'});
   if(d.tasks&&d.tasks.length){var nn=function(n){return Number(n).toLocaleString()};
@@ -11862,7 +17129,11 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
  setMode:function(m){this.mode=m;$$('#smode button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.m===m?'true':'false')});
   var nl=$('#o_nearl');if(nl)nl.hidden=m!=='aw';var qi=$('#q');if(qi)qi.placeholder={re:'text or regex, e.g.  Connection refused|timed out',ex:'exact text, every character as typed, e.g.  ssl:True',aw:'words in any order on one line, e.g.  pulp tasks failed'}[m]||''},
  unfilter:function(k){var all=k==='all';if(all||k==='time'){$('#o_from').value='';$('#o_to').value=''}if(all||k==='x')$('#o_x').value='';if(all||k==='files'){this.off={};this.offMine=null;this.drawFiles()}this.act();if($('#q').value.trim())this.run()},
- run:function(){var self=this,q=$('#q').value.trim();if(!q)return;this.init();if(!this.fams.length&&this.ready){var r=this.ready;this.ready=null;$('#sstat').textContent='loading the file list…';r.then(function(){self.run()});return}this.unback();if(this.ctl)this.ctl.abort();this.ctl=window.AbortController?new AbortController():null;var t0=Date.now();
+ run:function(){var self=this,q=$('#q').value.trim();if(!q)return;this.init();
+  if(this.kMine&&q!==this.scopeQ){this.setMode(this.kMine.mode||'re');$('#o_cs').checked=!!this.kMine.cs;this.kMine=null}
+  if(this.scopeMine&&q!==this.scopeQ){var sm=this.scopeMine;this.scopeMine=null;if($('#preset').value!==sm){$('#preset').value=sm;this.fams=[];this.ready=this.loadFiles()}}   /* a known message had widened the logs: these are other words, so back to the user's own choice */
+  if(this.octl)this.octl.abort();this.otherHtml='';this.mcache={};this.mop={};this.mshown=60;
+  if(!this.fams.length&&this.ready){var r=this.ready;this.ready=null;$('#sstat').textContent='loading the file list…';r.then(function(){self.run()});return}this.unback();if(this.ctl)this.ctl.abort();this.ctl=window.AbortController?new AbortController():null;var t0=Date.now();
   /* regex: as typed. exact text: every character means itself. all words: each word somewhere on the line, any order,
      with anything between them; 'in one request': anywhere in the lines of one request. Results are marked word by word. */
   var mode=this.mode||'re',ww=$('#o_ww').checked,words=[],pat,hl,er=function(x){return x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')};
@@ -11884,65 +17155,165 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
   var u='/search?q='+encodeURIComponent(pat)+'&cs='+($('#o_cs').checked?1:0)+'&ctx='+$('#o_ctx').value+'&x='+encodeURIComponent($('#o_x').value.trim())+
    '&from='+encodeURIComponent($('#o_from').value.trim())+'&to='+encodeURIComponent($('#o_to').value.trim())+
    (words.length>1?'&w='+encodeURIComponent(words.join('\n'))+(near?'&near=req':''):'');
-  this.vfile=null;setHash(this.hashOf());
+  var sc=only?'logs':$('#preset').value;u+='&in='+sc;this.lastOn=on;     /* a link to one file reads that file whole */
+  if(this.viewMode!=='lines')$('#sres').innerHTML='<div id="sreq"></div><div class="nc">searching…</div>';
+  if(!this.viewOpen())this.vfile=null;var skey=this.hashOf().replace(/&(v|vm|ms)=[^&]*/g,'');this.lastKey=skey;   /* the search itself: the file open, the view and the order are not part of it */this.doneKey=null;navHash(this.hashOf());
   fetch(u+'&stream=1',{method:'POST',body:on.join('\n'),signal:this.ctl?this.ctl.signal:undefined}).then(function(r){return self.stream(r,hl,t0)}).then(function(d){clearInterval(self.tick);$('#sstop').hidden=true;
-   if(d.error){$('#sstat').textContent='error: '+d.error;return}self.lastU=u;self.lastPat=hl;self.remember(q);self.show(d,hl)}).catch(function(e){clearInterval(self.tick);$('#sstop').hidden=true;$('#sstat').textContent=e.name==='AbortError'?'stopped':'search failed: '+e+' (is sosview-lite serve still running?)'})},
+   if(d.error){$('#sstat').textContent='error: '+d.error;return}self.lastU=u;self.lastPat=hl;self.remember(q);self.show(d,hl);if(self.lastKey===skey)self.doneKey=skey;self.other(u,sc,d)}).catch(function(e){clearInterval(self.tick);$('#sstop').hidden=true;$('#sstat').textContent=e.name==='AbortError'?'stopped':'search failed: '+e+' (is sosview-lite serve still running?)'})},
  cont:function(){var self=this,a=this.last;if(!a||!a.unscanned||!a.unscanned.length)return;var t0=Date.now(),n=a.unscanned.length;
   clearInterval(this.tick);this.tick=setInterval(function(){$('#sstat').textContent='searching the remaining '+n+' files… '+Math.round((Date.now()-t0)/1000)+' s'},400);
   fetch(this.lastU,{method:'POST',body:a.unscanned.join('\n')}).then(function(r){return r.json()}).then(function(b){clearInterval(self.tick);if(b.error){$('#sstat').textContent='error: '+b.error;return}
    var byf={};a.groups.forEach(function(g){byf[g.file]=g});
    b.groups.forEach(function(g){var o=byf[g.file];if(!o){a.groups.push(g);return}var off=o.members.length;o.members=o.members.concat(g.members);
-    o.lines=o.lines.concat(g.lines.map(function(l){return [l[0],l[1],l[2],l[3]+off]}));o.n+=g.n;o.shown+=g.shown});
+    o.lines=o.lines.concat(g.lines.map(function(l){return [l[0],l[1],l[2],l[3]+off]}));o.n+=g.n;o.shown+=g.shown;if(g.tk){o.tk=o.tk||{};Object.keys(g.tk).forEach(function(k){o.tk[k]=g.tk[k]})}});
    a.groups.sort(function(x,y){return y.n-x.n});a.hits+=b.hits;a.files_hit+=b.files_hit;a.files_scanned+=b.files_scanned;a.ms+=b.ms;
    Object.keys(b.counts||{}).forEach(function(k){a.counts[k]=(a.counts[k]||0)+b.counts[k]});
    var P={},H={},F={},L={};a.patterns.concat(b.patterns).forEach(function(p){P[p.key]=(P[p.key]||0)+p.n;if(p.hosts)H[p.key]=Math.max(H[p.key]||0,p.hosts);if(p.first&&(!F[p.key]||p.first<F[p.key]))F[p.key]=p.first;if(p.last&&(!L[p.key]||p.last>L[p.key]))L[p.key]=p.last});
    if(a.when&&b.when&&a.when.unit===b.when.unit){var W={};a.when.rows.concat(b.when.rows).forEach(function(r){W[r[0]]=(W[r[0]]||0)+r[1]});a.when.rows=Object.keys(W).sort().map(function(k){return [k,W[k]]})}else if(b.when&&b.when.rows.length&&!(a.when&&a.when.rows.length))a.when=b.when;
    a.patterns=Object.keys(P).map(function(k){return {key:k,n:P[k],hosts:H[k]||0,first:F[k]||'',last:L[k]||''}}).sort(function(x,y){return y.n-x.n}).slice(0,20);
+   var M={};(a.messages||[]).concat(b.messages||[]).forEach(function(p){var o=M[p.key];if(!o){M[p.key]=p;return}o.n+=p.n;o.hosts=Math.max(o.hosts||0,p.hosts||0);if(p.first&&(!o.first||p.first<o.first))o.first=p.first;
+    if(p.last&&(!o.last||p.last>o.last)){o.last=p.last;o.sample=p.sample||o.sample}var L={};(o.logs||[]).concat(p.logs||[]).forEach(function(x){L[x]=1});o.logs=Object.keys(L).sort()});
+   a.messages=Object.keys(M).map(function(k){return M[k]}).sort(function(x,y){return (y.last||'').localeCompare(x.last||'')||y.n-x.n});a.npat=Math.max(a.messages.length,(a.npat||0)+(b.npat||0)-(((a.messages||[]).length+(b.messages||[]).length)-Object.keys(M).length));
+   a.filtered=(a.filtered||0)+(b.filtered||0);a.capped=a.capped||b.capped;a.counted=(a.counted||0)+(b.counted||0);self.mcache={};
    a.skipped=a.skipped.concat(b.skipped);a.unscanned=b.unscanned;a.unscanned_bytes=b.unscanned_bytes;a.stopped=b.stopped;self.show(a,self.lastPat)})},
+ /* mutes are kept per report, in this browser only */
+ muteKey:function(){return 'sv.mute.'+(($('.me strong')||{}).textContent||'')+'.'+((window.TASKS&&TASKS.collected)||'')},
+ /* before any search: the messages in this report that are known to come with a problem (the catalog's count, and the user's own learned file when there is one) */
+ home:function(){var self=this,K=window.KNOWNP||[],N=window.KNOWNN||{},num=function(n){return Number(n).toLocaleString()},lim=this.kshown||15;
+  var ref=function(r){var k=r[0],id=r[1],t=r[2]||'';if(k==='kcs')return '<a class="kc" href="https://access.redhat.com/solutions/'+esc(id)+'" target="_blank" rel="noopener noreferrer" title="'+esc(t)+'">KCS '+esc(id)+'</a>';
+   if(k==='bug')return '<a class="kc" href="'+(/^\d+$/.test(id)?'https://bugzilla.redhat.com/show_bug.cgi?id=':'https://issues.redhat.com/browse/')+esc(id)+'" target="_blank" rel="noopener noreferrer" title="'+esc(t)+'">'+esc(id)+'</a>';return '<span title="'+esc(t)+'">'+esc(id)+'</span>'};
+  var h='<div id="sreq"></div><div class="kbox"><div class="lbl" style="padding:0 0 6px">KNOWN PROBLEMS IN THIS REPORT · messages that are known to come with a problem, the most recent first · click one for its lines</div>';
+  if(!K.length)h+='<div class="nc">'+(N.catalog?'none of the '+num(N.catalog)+' known error strings'+(N.learned?' or your '+num(N.learned)+' learned messages':'')+' is in this report&#39;s logs':'no known error strings to look for')+'. Search above, or pick <b>errors</b> from <b>quick</b>.</div>';
+  else{h+='<div class="krow mhd"><span>LAST SEEN</span><span>COUNT</span><span>MESSAGE · WHAT IT USUALLY MEANS</span><span>READ MORE</span></div>';
+   K.slice(0,lim).forEach(function(r,i){var rf=(r.x||[]).slice(0,2).map(function(x){return ref(['kcs',x[0],x[1]])}).concat((r.refs||[]).slice(0,3).map(ref));
+    h+='<div class="krow" data-i="'+i+'" tabindex="0" role="button" title="'+esc(r.t+'\n\n'+r.c+'\n\nin: '+(r.files||[]).join(', ')+(r.first?'\nfirst seen '+r.first:''))+'"><span class="mls">'+esc(r.last||'no time')+'</span><span class="mn">'+num(r.n)+'</span>'+
+     '<span class="kt"><b>'+esc(r.t)+(r.src==='learned'?'<span class="ksrc" title="from your own learned-signatures file">yours</span>':'')+'</b><span>'+esc(r.c||'')+(r.also?' · '+r.also+' more known cause'+(r.also===1?'':'s'):'')+'</span></span><span class="kx">'+rf.join(' ')+'</span></div>'});
+   if(K.length>lim)h+='<div class="mmore"><a href="#" id="kmore">show the other '+(K.length-lim)+'</a></div>';
+   h+='<div class="gp" style="padding-top:6px">'+num(K.length)+' found. A known message is a lead, not a diagnosis: read its lines before you rely on it. Everything else: search above, or <b>quick ▾ errors</b>.</div>'}
+  $('#sres').innerHTML=h+'</div>';
+  $$('#sres .krow[data-i]').forEach(function(x){var go=function(e){if(e.target.closest('a'))return;self.knownRun(K[+x.dataset.i])};x.onclick=go;x.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();go(e)}}});
+  if($('#kmore'))$('#kmore').onclick=function(e){e.preventDefault();self.kshown=K.length;self.home()}},
+ knownRun:function(r){var self=this,p=$('#preset');if(!this.kMine)this.kMine={mode:this.mode,cs:$('#o_cs').checked};this.scopeQ=r.q;$('#q').value=r.q;this.setMode('ex');$('#o_cs').checked=true;$('#o_ww').checked=false;$('#o_x').value='';
+  if(p.value!==r.sc){if(!this.scopeMine)this.scopeMine=p.value;this.scopeQ=r.q;p.value=r.sc;this.fams=[];this.ready=this.loadFiles()}else if(this.scopeMine)this.scopeQ=r.q;
+  this.run()},
+ /* how many more hits the logs outside the chosen scope hold: counted after the result is on screen */
+ other:function(u,sc,d){var self=this;this.otherHtml='';if(this.octl)this.octl.abort();if(sc!=='satellite'&&sc!=='satrhel')return;
+  var base=d.filtered||0,put=function(n,more){self.otherHtml=n?'· <a href="#" id="sotherl" title="search every log">'+Number(n).toLocaleString()+(more?'+':'')+' more in other logs ›</a>':'';var e=$('#sother');if(e){e.innerHTML=self.otherHtml;self.otherWire()}};
+  put(base,sc==='satellite');if(sc!=='satellite')return;
+  var have={};this.fams.forEach(function(f){f.members.forEach(function(m){have[m.path]=1})});
+  if(!this.allLogs)this.allLogs=fetch('/files?preset=logs&dup=0').then(function(r){return r.json()});
+  this.allLogs.then(function(fd){var rest=[];(fd.families||[]).forEach(function(f){f.members.forEach(function(m){if(!have[m.path])rest.push(m.path)})});
+   if(!rest.length||self.lastU!==u){put(base,false);return}
+   self.octl=window.AbortController?new AbortController():null;
+   return fetch(u.replace(/&in=[^&]*/,'')+'&in=logs&count=1&stream=1',{method:'POST',body:rest.join('\n'),signal:self.octl?self.octl.signal:undefined}).then(function(r){return r.text()}).then(function(tx){
+    if(self.lastU!==u)return;var ls=tx.trim().split('\n'),b={};try{b=JSON.parse(ls[ls.length-1]).done||{}}catch(e){}put(base+(b.hits||0),!!b.capped)})}).catch(function(){})},
+ otherWire:function(){var self=this,a=$('#sotherl');if(a)a.onclick=function(e){e.preventDefault();self.scopeMine=null;$('#preset').value='logs';self.fams=[];self.ready=self.loadFiles();self.run()}},
+ /* the lines of one distinct message, newest first, under its row */
+ msgLines:function(p,box){var self=this,sm=p.sample,num=function(n){return Number(n).toLocaleString()};
+  var head=sm?'<div class="mhd2">newest line · <a href="#" class="vw" data-view="'+esc(sm[0]+':'+sm[1])+'">'+esc(sm[0].split('/').pop())+' line '+num(sm[1])+' · view in file ›</a></div>':'';
+  if(this.mcache[p.key]){box.innerHTML=this.mcache[p.key];return}
+  box.innerHTML=head+'<div class="nc" style="padding:4px 12px">reading its lines…</div>';
+  var want={},rels=[];(p.logs||[]).forEach(function(k){want[k]=1});this.fams.forEach(function(f){if(want[f.key])f.members.forEach(function(m){if(!self.off[m.path])rels.push(m.path)})});
+  if(!rels.length)rels=this.lastOn||[];var u=this.lastU;
+  fetch(u.replace(/&ctx=\d+/,'&ctx=0')+'&msg='+encodeURIComponent(p.key)+(p.hosts?'&mh=1':''),{method:'POST',body:rels.join('\n')}).then(function(r){return r.json()}).then(function(b){if(self.lastU!==u)return;
+   if(b.error){box.innerHTML=head+'<div class="nc" style="padding:4px 12px">'+esc(b.error)+'</div>';return}
+   var out=head,mark=self.markFn||function(t){return CZ.line(t)};
+   (b.groups||[]).forEach(function(g){self.order[g.file]=[];g.members.forEach(function(m){self.famOf[m]=g.file;self.hits[m]=[]});
+    var ls=g.lines.filter(function(l){return l[0]!==null&&l[2]});ls.forEach(function(l){var m=g.members[l[3]];self.hits[m].push(l[0]);self.order[g.file].push([m,l[0]])});
+    out+='<div class="mhd2"><b>'+esc(g.file)+'</b> · '+num(g.n)+' line'+(g.n===1?'':'s')+(g.n>ls.length?' · the newest '+ls.length+' are here':'')+' · newest first</div><div class="grp"><div class="gl">'+
+     ls.slice().reverse().map(function(l){var m=g.members[l[3]],tl=LTK.link(g,m+':'+l[0]);return '<a href="#" data-view="'+esc(m+':'+l[0])+'" class="vw'+(tl?' tkd':'')+'" title="'+esc(l[1].slice(0,600))+'">'+tl+'<i>'+l[0]+'</i>'+rids(mark(l[1]))+'</a>'}).join('')+'</div></div>'});
+   if(!(b.groups||[]).length)out+='<div class="nc" style="padding:4px 12px">its lines were not found again'+(b.stopped?' ('+esc(b.stopped)+')':'')+'</div>';
+   self.mcache[p.key]=out;box.innerHTML=out}).catch(function(e){box.innerHTML=head+'<div class="nc" style="padding:4px 12px">could not read its lines: '+esc(String(e))+'</div>'})},
  show:function(d,q,partial){var self=this,re=null,keepTop=$('#sres').scrollTop;try{re=new RegExp(q,d.cs?'g':'gi')}catch(e){}
-  var un=d.unscanned||[],mb=function(b){return b>=1048576?(b/1048576).toFixed(0)+' MB':Math.max(1,Math.round(b/1024))+' KB'};if(!partial)self.last=d;
-  var st=(d.hits===0?'0 matches in the '+d.files_scanned.toLocaleString()+' file'+(d.files_scanned===1?'':'s')+' searched':d.hits.toLocaleString()+' match'+(d.hits===1?'':'es')+' · '+d.groups.length+' log'+(d.groups.length===1?'':'s')+' ('+d.files_hit+' of '+d.files_scanned+' files)')+' · '+(d.ms/1000).toFixed(1)+' s';
+  var un=d.unscanned||[],mb=function(b){return b>=1048576?(b/1048576).toFixed(0)+' MB':Math.max(1,Math.round(b/1024))+' KB'},num=function(n){return Number(n).toLocaleString()};if(!partial)self.last=d;
+  var msgs=d.messages||[],mode=(this.viewMode==='lines'||!msgs.length)?'lines':'msg',byn=this.msort==='n';
+  /* a total above the limit is a floor, and says so */
+  var st=(d.hits===0?'0 matches in the '+num(d.files_scanned)+' file'+(d.files_scanned===1?'':'s')+' searched':num(d.hits)+(d.capped?'+':'')+' match'+(d.hits===1?'':'es')+(d.npat?' · '+num(d.npat)+' distinct message'+(d.npat===1?'':'s'):'')+' · '+d.groups.length+' log'+(d.groups.length===1?'':'s')+' ('+d.files_hit+' of '+d.files_scanned+' files)')+' · '+(d.ms/1000).toFixed(1)+' s';
   if(un.length)st+=' · <b>'+un.length+' file'+(un.length===1?'':'s')+' ('+mb(d.unscanned_bytes)+') not searched yet</b> (time budget) <a href="#" id="scont">continue with those</a>';
   else if(d.stopped)st+=' · stopped: '+esc(d.stopped);
   if(d.skipped&&d.skipped.length)st+=' · '+d.skipped.length+' file(s) left out for their size';
   if(d.near)st+=' · '+d.near.requests.toLocaleString()+' request'+(d.near.requests===1?' holds':'s hold')+' every word between '+(d.near.requests===1?'its':'their')+' lines'+(d.near.cut?' (the first '+(d.near.requests>400?'400':'ones read')+' are shown)':'');
   if(d.words)st+=' · each word on its own: '+d.words.map(function(w){return '<b>'+esc(w[0].replace(/\\b/g,'').replace(/\\(.)/g,'$1'))+'</b> '+w[1].toLocaleString()+(w[2]?'+':'')+' line'+(w[1]===1?'':'s')}).join(', ');
-  if(!partial){$('#sstat').innerHTML=st;if($('#scont'))$('#scont').onclick=function(e){e.preventDefault();self.cont()}}
-  this.counts=d.counts||{};this.drawFiles();this.hits={};this.order={};this.famOf={};
+  if(!partial){$('#sstat').innerHTML=st+' <span id="sother">'+(self.otherHtml||'')+'</span>';self.otherWire();if($('#scont'))$('#scont').onclick=function(e){e.preventDefault();self.cont()}}
+  this.counts=d.counts||{};this.drawFiles();if(!this.mcache||!Object.keys(this.mcache).length){this.hits={};this.order={};this.famOf={}}
   function mark(t){if(!re)return CZ.line(t);var o='',l=0,m;re.lastIndex=0;while((m=re.exec(t))&&m[0].length){o+=CZ.line(t.slice(l,m.index))+'<mark>'+CZ.ids(esc(m[0]))+'</mark>';l=m.index+m[0].length}return o+CZ.line(t.slice(l))}   /* the text searched for stays a link: a task id opens its task */
-  var h='';
-  /* when the hits happened, by the time on each line: a bar per day (per hour within three days); a click searches that day or hour */
+  this.markFn=mark;
+  var h='',chart='';
+  /* when the hits happened, by the time on each line: a bar per day (per hour within three days); a click searches that day or hour.
+     It is the first thing above the results in both views, as in 2.64; 'when' in the messages view folds it away */
   var wn=d.when&&d.when.rows&&d.when.rows.length>1?d.when:null;
-  if(wn){var rows=wn.rows.slice(-120),mx=0;rows.forEach(function(r){mx=Math.max(mx,r[1])});
-   h+='<div class="when"><div class="lbl" style="padding:0 0 4px">HITS PER '+(wn.unit==='hour'?'HOUR':'DAY')+' (the time on each line)'+(wn.rows.length>rows.length?' · newest '+rows.length+' of '+wn.rows.length+' days':'')+' · click a bar to search only that '+wn.unit+'</div><div class="wbars">'+
+  if(wn&&(mode==='lines'||self.whenOpen!==false)){var rows=wn.rows.slice(-120),mx=0;rows.forEach(function(r){mx=Math.max(mx,r[1])});
+   chart='<div class="when"><div class="lbl" style="padding:0 0 4px">HITS PER '+(wn.unit==='hour'?'HOUR':'DAY')+' (the time on each line)'+(wn.rows.length>rows.length?' · newest '+rows.length+' of '+wn.rows.length+' days':'')+' · click a bar to search only that '+wn.unit+'</div><div class="wbars">'+
     rows.map(function(r){return '<a href="#" class="wb" data-k="'+esc(r[0])+'" title="'+esc(r[0]+(wn.unit==='hour'?':00':''))+' · '+r[1].toLocaleString()+' hit'+(r[1]===1?'':'s')+'"><i style="height:'+Math.max(6,Math.round(100*r[1]/mx))+'%"></i></a>'}).join('')+
     '</div><div class="waxis"><span>'+esc(rows[0][0]+(wn.unit==='hour'?':00':''))+'</span><span>most in one '+wn.unit+': '+mx.toLocaleString()+'</span><span>'+esc(rows[rows.length-1][0]+(wn.unit==='hour'?':00':''))+'</span></div></div>'}
-  if(d.patterns.length>1){var byf=self.distBy==='first',ps=d.patterns.slice();if(byf)ps.sort(function(a,b){return (a.first||'9').localeCompare(b.first||'9')||b.n-a.n});
-   var timed=d.patterns.some(function(p){return p.first});
-   h+='<div class="dist"><div class="lbl" style="padding:0 0 4px">DISTINCT MESSAGES (times and ids left out'+(timed?'; the time is when each was first seen':'')+')'+(timed?' · order: <a href="#" class="dord'+(byf?'':' on')+'" data-o="n">most frequent</a> <a href="#" class="dord'+(byf?' on':'')+'" data-o="first">first seen</a>':'')+'</div>'+ps.slice(0,8).map(function(p){var ks=sigOf(p.key);return '<div title="'+esc(p.key)+(p.first?'\nfirst '+p.first+' · last '+p.last:'')+'">'+String(p.n).padStart(7)+'  '+(timed?'<span class="fs">'+(p.first?esc(p.first):'                ')+'</span>  ':'')+'<span class="ml" data-q="'+esc(p.key)+'">'+esc(p.key)+'</span>'+(p.hosts?'<span class="hn" title="the same message for '+p.hosts+' host names; HOST stands for the name">'+p.hosts+' hosts</span>':'')+(ks>=0?'<span class="kn" data-sig="'+ks+'" title="known error string · one known cause: '+esc(SIGS[ks].c)+'">?</span>':'')+'</div>'}).join('')+'</div>'}
-  if(d.groups.length)h+='<div class="rbar"><span>'+d.groups.length+' log'+(d.groups.length===1?'':'s')+(d.groups.length>1?' · click a name to open or close it':'')+'</span>'+(d.groups.length>1?'<a href="#" id="gopen">expand all</a><a href="#" id="gshut">collapse all</a>':'')+'<a href="#" id="scopy" title="file:line and text of every match shown">copy as text</a></div>';
-  d.groups.forEach(function(g,gi){var open=gi===0||d.groups.length<=3,multi=g.members.length>1,body='',mi=-1;self.order[g.file]=[];
-   g.members.forEach(function(p){self.famOf[p]=g.file;self.hits[p]=[]});
-   g.lines.forEach(function(l){var p=g.members[l[3]];
-    if(multi&&l[3]!==mi){mi=l[3];body+='<div class="mh">'+esc(p.split('/').pop())+' · '+(d.counts[p]||0).toLocaleString()+' match'+(d.counts[p]===1?'':'es')+'</div>'}
-    if(l[0]===null){body+='<a class="gap"><i></i>…</a>';return}
-    if(l[2]){self.hits[p].push(l[0]);self.order[g.file].push([p,l[0]])}
-    var ks=l[2]?sigOf(l[1]):-1;body+='<a href="#" data-view="'+esc(p+':'+l[0])+'" class="vw'+(l[2]?'':' ctx')+'" title="'+esc(l[1].slice(0,600))+'"><i>'+l[0]+'</i>'+rids(l[2]?mark(l[1]):CZ.line(l[1]))+(ks>=0?'<span class="kn" data-sig="'+ks+'" title="known error string · one known cause: '+esc(SIGS[ks].c)+'">?</span>':'')+'</a>'});
-   h+='<div class="grp'+(open?'':' shut')+'"><div class="gh" tabindex="0" role="button" aria-expanded="'+(open?'true':'false')+'" title="click to open or close"><span class="tw">'+(open?'▾':'▸')+'</span><b title="'+esc(g.file)+'">'+esc(g.file)+'</b><span>'+g.n.toLocaleString()+' match'+(g.n===1?'':'es')+(multi?' in '+g.members.length+' files, oldest file first':'')+(g.n>g.shown?' · newest '+g.shown+' shown':'')+'</span></div><div class="gl">'+body+'</div></div>'});
+  var nmuted=msgs.filter(function(p){return self.muted[p.key]}).length,vis=[];
+  h+=chart;
+  if(d.groups.length)h+='<div class="mbar"><span>show <a href="#" class="mv'+(mode==='msg'?' on':'')+'" data-v="msg" title="one row per distinct message">messages</a><a href="#" class="mv'+(mode==='lines'?' on':'')+'" data-v="lines" title="the matching lines, log by log">lines</a></span>'+
+   (mode==='msg'?'<span>order <a href="#" class="mo'+(byn?'':' on')+'" data-o="last">most recent</a><a href="#" class="mo'+(byn?' on':'')+'" data-o="n">most frequent</a></span>':'')+
+   (mode==='msg'&&nmuted?'<span>'+nmuted+' muted · <a href="#" id="mshow">'+(self.showMuted?'hide':'show')+'</a></span>':'')+
+   (wn&&mode==='msg'?'<a href="#" id="mwhen" title="hits per day or hour; click a bar to search only that time">when '+(self.whenOpen!==false?'▾':'▸')+'</a>':'')+
+   (mode==='lines'&&d.groups.length>1?'<a href="#" id="gopen">expand all</a><a href="#" id="gshut">collapse all</a>':'')+
+   '<a href="#" id="scopy" title="'+(mode==='msg'?'the message list as text':'file:line and text of every match shown')+'">copy as text</a></div>';
+  /* the tasks the matching lines belong to. Bounded: only the lines this result lists (the newest of each log) are looked at, and the line says so when there are more */
+  var TKS={},tkn=0,exn=0;d.groups.forEach(function(g){g.lines.forEach(function(l){if(l[0]===null||!l[2])return;exn++;var ids=g.tk&&g.tk[g.members[l[3]]+':'+l[0]];if(!ids)return;var rs=LTK.rows(ids);if(rs.length)tkn++;rs.forEach(function(r){TKS[r.id]=1})})});
+  var tki=Object.keys(TKS),tkw=tki.length===1?'1 task':num(tki.length)+' tasks';
+  if(tki.length)h+='<div class="stk" id="stk" title="'+num(tkn)+' of the '+num(exn)+' lines looked at carry a task id, an execution plan id, or the id of the request that started a task">'+
+   (exn<d.hits?'among the newest '+num(exn)+' of '+num(d.hits)+(d.capped?'+':'')+' matching lines: '+num(tkn)+' belong to '+tkw:'these lines belong to '+tkw)+' · <a href="#" id="stkgo">open '+(tki.length===1?'it':'them')+' ›</a></div>';
+  if(mode==='msg'){
+   var rows2=msgs.slice();if(byn)rows2.sort(function(a,b){return b.n-a.n||(b.last||'').localeCompare(a.last||'')});       /* the server sends them most recent first */
+   vis=rows2.filter(function(p){return self.showMuted||!self.muted[p.key]});var lim=self.mshown||60;
+   var spark=function(p){var ds=(p.days||[]).slice(-14);if(ds.length<2)return '';var mx=0;ds.forEach(function(x){mx=Math.max(mx,x[1])});
+    return '<span class="msp" title="'+esc(ds.map(function(x){return x[0]+': '+x[1]}).join('\n'))+'">'+ds.map(function(x){return '<i style="height:'+Math.max(1,Math.round(11*x[1]/mx))+'px"></i>'}).join('')+'</span>'};
+   h+='<div class="mlist"><div class="mrow mhd"><span>LAST SEEN</span><span>COUNT</span><span>MESSAGE (times and ids left out)</span><span>LOGS</span><span>FIRST SEEN</span><span></span></div>';
+   vis.slice(0,lim).forEach(function(p,i){var ks=sigOf(p.key),mu=!!self.muted[p.key],op=!!self.mop[p.key],lg=(p.logs||[]).map(function(x){return x.split('/').pop()});
+    h+='<div class="mrow'+(mu?' muted':'')+(op?' op':'')+'" data-i="'+i+'" tabindex="0" role="button" aria-expanded="'+op+'" title="'+esc(p.key)+(p.sample?'\n\nnewest line:\n'+esc(String(p.sample[2]).slice(0,400)):'')+'">'+
+     '<span class="mls">'+esc(p.last||'no time')+'</span><span class="mn">'+num(p.n)+'</span><span class="mt"><span class="tw">'+(op?'▾':'▸')+'</span>'+spark(p)+esc(p.key)+
+     (p.hosts?'<span class="hn" title="the same message for '+p.hosts+' host names; HOST stands for the name">'+p.hosts+' hosts</span>':'')+(ks>=0?'<span class="kn" data-sig="'+ks+'" title="known error string · one known cause: '+esc(SIGS[ks].c)+'">?</span>':'')+'</span>'+
+     '<span class="mg" title="'+esc((p.logs||[]).join('\n'))+'">'+esc(lg.slice(0,2).join(', ')+(lg.length>2?' +'+(lg.length-2):''))+'</span><span class="mf">'+esc(p.first||'')+'</span>'+
+     '<button type="button" class="mmu" data-i="'+i+'" title="'+(mu?'show this message again':'hide this message for this report (kept in this browser)')+'">'+(mu?'unmute':'mute')+'</button></div><div class="mlines" data-for="'+i+'"'+(op?'':' hidden')+'></div>'});
+   if(!vis.length&&nmuted)h+='<div class="nc" style="padding:8px">every message of this search is muted: <b>show</b> above brings them back</div>';
+   if(vis.length>lim)h+='<div class="mmore"><a href="#" id="mmore">show '+Math.min(60,vis.length-lim)+' more</a> · '+num(vis.length-lim)+' not shown</div>';
+   var notes=[];if(d.npat>msgs.length)notes.push(num(msgs.length)+' of '+num(d.npat)+' distinct messages are listed: the most recent and the most frequent');
+   if(d.counted!==undefined&&d.counted<d.hits)notes.push('the list covers the first '+num(d.counted)+' matches');
+   if(notes.length)h+='<div class="gp" style="padding:6px 8px">'+notes.join(' · ')+'</div>';
+   h+='</div>'}
+  else{
+   d.groups.forEach(function(g,gi){var open=gi===0||d.groups.length<=3,multi=g.members.length>1,body='',mi=-1;self.order[g.file]=[];
+    g.members.forEach(function(p){self.famOf[p]=g.file;self.hits[p]=[]});
+    g.lines.forEach(function(l){if(l[0]!==null&&l[2]){var p=g.members[l[3]];self.hits[p].push(l[0]);self.order[g.file].push([p,l[0]])}});
+    /* newest first: the runs of lines (a hit with its context) in reverse; inside a run the lines keep the file's order */
+    var blocks=[],cur=[];g.lines.forEach(function(l){if(l[0]===null||(cur.length&&cur[cur.length-1][3]!==l[3])){if(cur.length)blocks.push(cur);cur=[]}if(l[0]!==null)cur.push(l)});if(cur.length)blocks.push(cur);blocks.reverse();
+    blocks.forEach(function(b,bi){var p=g.members[b[0][3]];
+     if(multi&&b[0][3]!==mi){mi=b[0][3];body+='<div class="mh">'+esc(p.split('/').pop())+' · '+(d.counts[p]||0).toLocaleString()+' match'+(d.counts[p]===1?'':'es')+'</div>'}
+     else if(bi)body+='<a class="gap"><i></i>…</a>';
+     b.forEach(function(l){var ks=l[2]?sigOf(l[1]):-1,tl=l[2]?LTK.link(g,p+':'+l[0]):'';body+='<a href="#" data-view="'+esc(p+':'+l[0])+'" class="vw'+(l[2]?'':' ctx')+(tl?' tkd':'')+'" title="'+esc(l[1].slice(0,600))+'">'+tl+'<i>'+l[0]+'</i>'+rids(l[2]?mark(l[1]):CZ.line(l[1]))+(ks>=0?'<span class="kn" data-sig="'+ks+'" title="known error string · one known cause: '+esc(SIGS[ks].c)+'">?</span>':'')+'</a>'})});
+    h+='<div class="grp'+(open?'':' shut')+'"><div class="gh" tabindex="0" role="button" aria-expanded="'+(open?'true':'false')+'" title="click to open or close"><span class="tw">'+(open?'▾':'▸')+'</span><b title="'+esc(g.file)+'">'+esc(g.file)+'</b><span>'+g.n.toLocaleString()+' match'+(g.n===1?'':'es')+(multi?' in '+g.members.length+' files':'')+(g.n>g.shown?' · the newest '+g.shown+' are here':'')+' · newest first</span></div><div class="gl">'+body+'</div></div>'})}
   var nm='no matches';
-  if(!partial&&!h){var tot=0,onn=0,one='';self.fams.forEach(function(fm){fm.members.forEach(function(m){tot++;if(!self.off[m.path]){onn++;one=m.path}})});
+  if(!partial&&!d.groups.length){var tot=0,onn=0,one='';self.fams.forEach(function(fm){fm.members.forEach(function(m){tot++;if(!self.off[m.path]){onn++;one=m.path}})});
    var nar=[];if(tot&&onn<tot)nar.push(onn===1?'only '+esc(one)+' was searched ('+(tot-1).toLocaleString()+' other files are unticked)':'only '+onn+' of '+tot.toLocaleString()+' files were searched');
    if($('#o_from').value.trim()||$('#o_to').value.trim())nar.push('only lines in the time window');if($('#o_x').value.trim())nar.push('lines matching the "hide" pattern were left out');
-   if(nar.length)nm='no matches · '+nar.join(' · ')+' <button type="button" class="btn2" id="swide">search every file, any time</button>'}
-  $('#sres').innerHTML='<div id="sreq">'+(self.req&&self.req.q===$('#q').value.trim()?self.req.html:'')+'</div>'+(h||'<div class="nc">'+(partial?'searching…':nm)+'</div>');self.reqWire();if($('#swide'))$('#swide').onclick=function(){self.unfilter('all')};$('#sres').scrollTop=partial?keepTop:0;
+   var sc=$('#preset').value;if(sc==='satellite'||sc==='satrhel')nar.push('searched: '+esc($('#preset').selectedOptions[0].textContent)+' (the count in the other logs follows above)');
+   if(nar.length)nm='no matches · '+nar.join(' · ')+((tot&&onn<tot)||$('#o_from').value.trim()||$('#o_to').value.trim()||$('#o_x').value.trim()?' <button type="button" class="btn2" id="swide">search every file, any time</button>':'')}
+  $('#sres').innerHTML='<div id="sreq">'+(self.req&&self.req.q===$('#q').value.trim()?self.req.html:'')+'</div>'+(d.groups.length?h:'<div class="nc">'+(partial?'searching…':nm)+'</div>');self.reqWire();if($('#swide'))$('#swide').onclick=function(){self.unfilter('all')};$('#sres').scrollTop=partial?keepTop:0;
+  if($('#stkgo'))$('#stkgo').onclick=function(e){e.preventDefault();if(tki.length===1){tab('tasks');Tasks.byId(tki[0])}else Tasks.focus('taskset',{ids:tki,what:'these search lines belong to'})};
   function setg(g,shut){g.classList.toggle('shut',shut);$('.tw',g).textContent=shut?'▸':'▾';$('.gh',g).setAttribute('aria-expanded',shut?'false':'true')}
   $$('#sres .gh').forEach(function(x){x.onclick=function(){setg(x.parentNode,!x.parentNode.classList.contains('shut'))};x.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();x.onclick()}}});
   if($('#scopy'))$('#scopy').onclick=function(e){e.preventDefault();var out=[$('#q').value+'  ('+$('#sstat').textContent.split(' · ').slice(0,2).join(' · ')+')'];
-   d.groups.forEach(function(g){out.push('== '+g.file+' ('+g.n+')');g.lines.forEach(function(l){if(l[0]!==null&&l[2])out.push(g.members[l[3]]+':'+l[0]+'  '+l[1])})});copy(out.join('\n')+'\n',this)};
+   if(mode==='msg')vis.forEach(function(p){out.push((p.last||'                ')+'  '+String(p.n).padStart(8)+'  '+p.key)});
+   else d.groups.forEach(function(g){out.push('== '+g.file+' ('+g.n+')');g.lines.forEach(function(l){if(l[0]!==null&&l[2])out.push(g.members[l[3]]+':'+l[0]+'  '+l[1])})});copy(out.join('\n')+'\n',this)};
   $$('#sres .wb').forEach(function(a){a.onclick=function(e){e.preventDefault();var k=a.dataset.k;if(k.length>10){$('#o_from').value=k+':00';$('#o_to').value=k+':59:59'}else{$('#o_from').value=k+' 00:00';$('#o_to').value=k+' 23:59:59'}dayFocus(k.slice(0,10));self.run()}});
-  $$('#sres .dord').forEach(function(a){a.onclick=function(e){e.preventDefault();self.distBy=a.dataset.o==='first'?'first':'n';self.show(d,q,partial)}});
+  var again=function(){self.show(d,q,partial)};
+  $$('#sres .mv').forEach(function(a){a.onclick=function(e){e.preventDefault();self.viewMode=a.dataset.v==='lines'?'lines':'msg';setHash(self.hashOf());again()}});
+  $$('#sres .mo').forEach(function(a){a.onclick=function(e){e.preventDefault();self.msort=a.dataset.o==='n'?'n':'last';setHash(self.hashOf());again()}});
+  if($('#mshow'))$('#mshow').onclick=function(e){e.preventDefault();self.showMuted=!self.showMuted;again()};
+  if($('#mwhen'))$('#mwhen').onclick=function(e){e.preventDefault();self.whenOpen=self.whenOpen===false;again()};
+  if($('#mmore'))$('#mmore').onclick=function(e){e.preventDefault();self.mshown=(self.mshown||60)+60;var t=$('#sres').scrollTop;again();$('#sres').scrollTop=t};
+  $$('#sres .mmu').forEach(function(b){b.onclick=function(e){e.stopPropagation();var p=vis[+b.dataset.i];if(!p)return;if(self.muted[p.key])delete self.muted[p.key];else self.muted[p.key]=1;store(self.muteKey(),JSON.stringify(self.muted));var t=$('#sres').scrollTop;again();$('#sres').scrollTop=t}});
+  $$('#sres .mrow[data-i]').forEach(function(x){var p=vis[+x.dataset.i],box=x.nextElementSibling;if(!p||!box)return;if(self.mop[p.key])self.msgLines(p,box);
+   var tg=function(e){if(e.target.closest('.kn,.mmu'))return;var op=!self.mop[p.key];if(op)self.mop[p.key]=1;else delete self.mop[p.key];x.classList.toggle('op',op);x.setAttribute('aria-expanded',op?'true':'false');$('.tw',x).textContent=op?'▾':'▸';box.hidden=!op;if(op)self.msgLines(p,box)};
+   x.onclick=tg;x.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();tg(e)}}});
   if($('#gopen')){$('#gopen').onclick=function(e){e.preventDefault();$$('#sres .grp').forEach(function(g){setg(g,false)})};$('#gshut').onclick=function(e){e.preventDefault();$$('#sres .grp').forEach(function(g){setg(g,true)})}}
-  if(partial)return;var pv=this.pendingView,pf=this.pendingFrom;this.pendingView=this.pendingFrom=null;var o=d.groups[0]&&self.order[d.groups[0].file][0];if(pv)this.view(pv,pf);else if(o)this.view(o[0]+':'+o[1])},
+  if(partial)return;var pv=this.pendingView,pf=this.pendingFrom;this.pendingView=this.pendingFrom=null;if(pv)this.view(pv,pf)},
  /* a streamed search: one JSON line per finished log, then {done}. Logs are drawn as they arrive, at most every 300 ms. */
  /* the last 10 searches, offered under the search box (kept in this browser) */
  remember:function(q){var h=[];try{h=JSON.parse(store('sv.recent')||'[]')||[]}catch(e){}h=[q].concat(h.filter(function(x){return x!==q})).slice(0,10);store('sv.recent',JSON.stringify(h));this.recent()},
@@ -11950,13 +17321,14 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
  stream:function(r,pat,t0){var self=this,ct=r.headers.get('Content-Type')||'';if(!/ndjson/.test(ct)||!r.body||!r.body.getReader||!window.TextDecoder)return r.json();
   var rd=r.body.getReader(),dec=new TextDecoder(),buf='',G=[],C={},fin=null,timer=null;
   function paint(){timer=null;if(fin)return;var gs=G.slice().sort(function(a,b){return b.n-a.n}),n=0,f=0;gs.forEach(function(g){n+=g.n;f+=g.members.length});
-   self.sofar=' · '+n.toLocaleString()+' match'+(n===1?'':'es')+' in '+gs.length+' log'+(gs.length===1?'':'s')+' so far';
+   self.sofar=' · '+n.toLocaleString()+' match'+(n===1?'':'es')+' in '+gs.length+' log'+(gs.length===1?'':'s')+' so far';if(self.viewMode!=='lines')return;
    self.show({hits:n,files_hit:f,files_scanned:0,ms:Date.now()-t0,cs:$('#o_cs').checked,unscanned:[],groups:gs,counts:C,patterns:[],skipped:[],stopped:''},pat,true)}
   function line(t){if(!t.trim())return;var o=JSON.parse(t);if(o.done){fin=o.done;return}G.push(o.group);Object.keys(o.counts||{}).forEach(function(k){C[k]=o.counts[k]});if(!timer)timer=setTimeout(paint,G.length===1?0:300)}
   function pump(){return rd.read().then(function(x){if(x.done){line(buf);clearTimeout(timer);return fin||{error:'the search ended without a result (is sosview-lite serve still running?)'}}
    buf+=dec.decode(x.value,{stream:true});var i;while((i=buf.indexOf('\n'))>=0){line(buf.slice(0,i));buf=buf.slice(i+1)}if(fin){clearTimeout(timer);rd.cancel().catch(function(){});return fin}return pump()})}
   return pump()},
- rows:function(ls){var hs=this.hits[this.vfile]||[],ln=this.vline;return ls.map(function(l){return '<div class="'+(l[0]===ln?'cur':(hs.indexOf(l[0])>=0?'hit':''))+'" id="v'+l[0]+'"><i>'+l[0]+'</i>'+rids(CZ.line(l[1]))+(function(){var k=sigOf(l[1]);return k<0?'':'<button type="button" class="kn" data-sig="'+k+'" title="known error string · one known cause: '+esc(SIGS[k].c.slice(0,160))+' · click: open it in Learn">?</button>'})()+'</div>'}).join('')},
+ rows:function(ls){var hs=this.hits[this.vfile]||[],ln=this.vline,TX=(typeof DNFTX!=='undefined'&&DNFTX&&DNFTX.rel===this.vfile&&DNFTX.ln)||null;   /* the dnf history file: a transaction's line opens its detail under it */
+  return ls.map(function(l){var tx=TX?TX[l[0]]:null;return '<div class="'+(l[0]===ln?'cur':(hs.indexOf(l[0])>=0?'hit':''))+(tx?' dtx':'')+'"'+(tx?' data-tx="'+tx+'" tabindex="0" title="click: what this transaction ran, its result and its packages"':'')+' id="v'+l[0]+'"><i>'+l[0]+'</i>'+rids(CZ.line(l[1]))+(function(){var k=sigOf(l[1]);return k<0?'':'<button type="button" class="kn" data-sig="'+k+'" title="known error string · one known cause: '+esc(SIGS[k].c.slice(0,160))+' · click: open it in Learn">?</button>'})()+'</div>'}).join('')},
  more:function(){var self=this,vb=$('#vb'),p=this.vfile;$$('.vmore',vb).forEach(function(x){x.remove()});var ds=$$('div[id^="v"]',vb);if(!ds.length)return;
   var first=+ds[0].id.slice(1),last=+ds[ds.length-1].id.slice(1),tot=this.vtotal||last,N=500;
   function bar(cls,label,a,b2,end){var x=document.createElement('div');x.className='vmore';x.innerHTML='<a href="#">'+label+'</a>'+(end?' · <a href="#" data-e="1">'+end+'</a>':'');
@@ -11968,12 +17340,18 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
   $$('.vmore',vb).forEach(function(x){x.remove()});var h0=vb.scrollHeight,t0=vb.scrollTop;if(up)vb.insertBefore(fr,vb.firstChild);else vb.appendChild(fr);self.more();if(up)vb.scrollTop=t0+(vb.scrollHeight-h0)})},
  goBack:function(){var b=this.back;this.unback();if(!b)return;tab(b.tab);var el=b.id&&document.getElementById(b.id);
   if(el){RV.reveal(el);el.scrollIntoView({block:'center'});el.classList.add('flash');setTimeout(function(){el.classList.remove('flash')},1600)}},
- unback:function(){var v=$('#sview');this.back=null;$('#vback').hidden=true;if(v.dataset.w!==undefined){v.style.width=v.dataset.w;delete v.dataset.w}},
- view:function(spec,from){var self=this,i=spec.lastIndexOf(':'),p=spec.slice(0,i),ln=+spec.slice(i+1)||1;this.vfile=p;this.vline=ln;
+ unback:function(){var v=$('#sview'),vk=$('#vback');this.back=null;this.idBack=null;vk.hidden=true;if(vk.dataset.t!==undefined){vk.title=vk.dataset.t;delete vk.dataset.t}if(v.dataset.w!==undefined){v.style.width=v.dataset.w;delete v.dataset.w}},
+ shut:function(){if(history.state&&history.state.vp)history.back();else this.closeView()},
+ viewOpen:function(){var v=$('#sview');return !!v&&!v.classList.contains('pcol')},
+ openView:function(){var v=$('#sview'),sp=v&&v.previousElementSibling;if(!v||!v.classList.contains('pcol'))return;v.classList.remove('pcol');if(sp&&sp.classList.contains('split'))sp.classList.remove('pcol');fit()},
+ closeView:function(){var v=$('#sview'),sp=v&&v.previousElementSibling;if(!v)return;this.unback();v.classList.add('pcol');if(sp&&sp.classList.contains('split'))sp.classList.add('pcol');this.vfile=null;
+  $$('.grp .gl a.cur').forEach(function(a){a.classList.remove('cur')});if(curTab()==='search')setHash(this.hashOf());fit()},
+ view:function(spec,from){var self=this,i=spec.lastIndexOf(':'),p=spec.slice(0,i),ln=+spec.slice(i+1)||1;var pv=this.viewOpen()?this.vfile:null;this.vfile=p;this.vline=ln;this.init();this.openView();this.vstep=false;
+  if(!from&&this.idBack&&pv!==p){var vk0=$('#vback');this.idBack=null;vk0.hidden=true;if(vk0.dataset.t!==undefined){vk0.title=vk0.dataset.t;delete vk0.dataset.t}}   /* another file: 'back' no longer leads to the id panel */
   if(from){this.init();this.back=from;var v=$('#sview');$('#vback').hidden=false;$('#vback').onclick=function(e){e.preventDefault();self.goBack()};
    if(v.dataset.w===undefined){v.dataset.w=v.style.width;v.style.width=Math.round(room(v))+'px'}
    if(!this.last)$('#sres').innerHTML='<div class="nc" style="padding:14px 4px;line-height:1.7">opened from the '+esc(from.tab)+' tab'+(from.title?': <b>'+esc(from.title.replace(/^\/\/\s*/,''))+'</b>':'')+'<br><b>'+esc(p)+'</b> is in the viewer on the right, at line '+ln.toLocaleString()+'.<br><a href="#" id="sback">‹ back to the '+esc(from.tab)+'</a> · or search above to search the logs</div>',$('#sback').onclick=function(e){e.preventDefault();self.goBack()}}
-  if(curTab()==='search'&&!from)setHash(this.hashOf());
+  if(curTab()==='search'&&!from){var hn=this.hashOf();if(pv===p)setHash(hn);else this.vstep=navHash(hn,{vp:pv===null&&location.hash===hn.replace(/&v=[^&]*/,'')})}
   $('#vpath').textContent=p.split('/').pop();$('#vpath').title=p;$('#vpos').textContent='loading…';$('#vraw').href='/file?path='+encodeURIComponent(p)+'&line='+ln;
   fetch('/view?path='+encodeURIComponent(p)+'&line='+ln).then(function(r){return r.json()}).then(function(d){if(self.vfile!==p||self.vline!==ln)return;if(d.error){$('#vpos').textContent='';$('#vb').textContent=p+': '+d.error;return}
    self.vtotal=d.total;$('#vpos').textContent='line '+ln.toLocaleString()+' of '+d.total.toLocaleString();
@@ -11985,11 +17363,15 @@ if(SERVE){var S=window.Search={inited:false,fams:[],off:{},fopen:{},counts:{},ct
   var n=o[i+dir];if(n)this.view(n[0]+':'+n[1])}};}
 function route(h,st){h=h||'';var el;
  if(h.indexOf('learn')===0&&$('#pane-learn')){tab('learn',true);Learn.show(h.slice(6)||'home',true)}
- else if(h.indexOf('tasks')===0){tab('tasks',true);if(h.indexOf('tasks/')===0)Tasks.byId(decodeURIComponent(h.slice(6)))}
+ else if(h.indexOf('tasks')===0){tab('tasks',true);if(h.indexOf('tasks/')===0)Tasks.byId(decodeURIComponent(h.slice(6)));else if(Tasks.done)Tasks.closeDetail()}
  else if(h.indexOf('search')===0){tab('search',true);if(window.Search)Search.fromHash(h)}
+ else if(h.indexOf('system')===0&&RV.has('sys')){tab('system',true)}
  else{tab('report',true);if(st&&st.y!==undefined)window.scrollTo(0,st.y);else if(h&&(el=document.getElementById(h))){RV.reveal(el);el.scrollIntoView({block:'start'});if(el.classList.contains('blk')){cur=blks.indexOf(el);el.classList.add('cur')}}}}
 try{history.scrollRestoration='manual'}catch(e){}      /* the page restores the Report position itself */
-window.addEventListener('popstate',function(e){route((location.hash||'').slice(1),e.state)});
+window.addEventListener('popstate',function(e){var st=e.state;tab.fresh='';
+ if(st&&st.idp){var k=IdP.stack.lastIndexOf(String(st.idp).toLowerCase());if(k>=0)IdP.stack=IdP.stack.slice(0,k+1);IdP.open(st.idp,true)}else IdP.close();route((location.hash||'').slice(1),st)});
+/* a link to another place on the Report: remember where it was clicked, so Back returns there */
+document.addEventListener('click',function(e){var a=e.target.closest?e.target.closest('a[href^="#"]'):null;if(a&&a.getAttribute('href').length>1&&curTab()==='report'){try{history.replaceState(Object.assign({},history.state||{tab:'report'},{y:window.pageYOffset}),'',location.hash||'#report')}catch(x){}}},true);
 route((location.hash||'').slice(1),null);
 })();
 """
@@ -11998,7 +17380,18 @@ route((location.hash||'').slice(1),null);
 # ---- search (serve) -------------------------------------------------------------------
 
 LOG_GLOBS = ["var/log/*", "sos_commands/logs/*", "var/lib/pgsql/data/log/*", "var/lib/pgsql/data/pg_log/*"]   # logs only: the task tables have their own preset
+# Satellite's own logs: Foreman, the smart proxy, the installer and satellite-maintain, Candlepin (Tomcat), Pulp,
+# httpd, PostgreSQL, and the smaller services it runs. Pulp, Dynflow and the units log to the journal: the system
+# logs are in this set too, but only their lines from a Satellite unit count (scope_must).
+SAT_GLOBS = ["var/log/foreman*", "var/log/candlepin/*", "var/log/tomcat*", "var/log/httpd/*", "var/log/pulp*", "var/log/katello*",
+             "var/log/qpid*", "var/log/qdrouterd*", "var/log/redis/*", "var/log/squid/*", "var/log/puppet*", "var/log/mosquitto*",
+             "var/log/satellite*", "var/log/capsule*", "var/log/hammer/*", "var/lib/pgsql/data/log/*", "var/lib/pgsql/data/pg_log/*",
+             "var/opt/rh/rh-postgresql12/lib/pgsql/data/log/*"]
+SYS_GLOBS = ["sos_commands/logs/journalctl*", "var/log/messages*"]
+RHSM_GLOBS = ["var/log/rhsm/*"]
 PRESETS = [
+    ("satellite", "Satellite logs", SAT_GLOBS + SYS_GLOBS),
+    ("satrhel", "Satellite + related RHEL lines", LOG_GLOBS + SAT_GLOBS[-1:]),
     ("logs", "all logs", LOG_GLOBS),
     ("foreman", "Foreman (production.log, installer, maintain)", ["var/log/foreman/*", "var/log/foreman-installer/*", "var/log/foreman-maintain/*"]),
     ("tasks", "task and Dynflow tables (database dumps)", ["sos_commands/foreman/foreman_tasks_*", "sos_commands/foreman/dynflow_*"]),
@@ -12010,6 +17403,39 @@ PRESETS = [
     ("config", "configuration (etc/)", ["etc/*"]),
     ("everything", "every file, including sos metadata", ["*"]),
 ]
+
+
+DEFAULT_SCOPE = "satellite"
+_SAT_TAG = (r"(?:pulp[\w@.-]*|gunicorn|foreman[\w@.-]*|dynflow[\w@.-]*|sidekiq|puma|candlepin|tomcat[\w-]*|server|httpd|postgres\w*|postmaster"
+            r"|redis[\w-]*|smart[-_]proxy|qdrouterd|qpidd|goferd|katello[\w@.-]*|satellite[\w@.-]*|capsule[\w@.-]*|hammer|puppet[\w-]*"
+            r"|receptor\w*|mosquitto|yggdrasil\w*|squid|valkey[\w-]*|httpd-(?:ssl-)?(?:access|error))")      # the last two: Satellite 6.20's tags
+_SAT_WORDS = (r"(?:foreman|katello|pulp|candlepin|satellite|capsule|dynflow|sidekiq|puma|tomcat|postgres|httpd|qpidd|qdrouterd|goferd|redis"
+              r"|hammer|smart[-_ ]proxy|puppet)")
+_RHSM_WORDS = r"(?:subscription-manager|rhsm|redhat\.repo|virt-who|entitlement|katello-ca-consumer|consumer cert)"
+_SYS_HEAD = r"^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+[\d:]{8}|\d{4}-\d\d-\d\dT\S+)\s+\S+\s+"
+# a system-log line that belongs to Satellite: written by one of its units, or by systemd or the kernel about one
+MUST_SAT = _SYS_HEAD + r"(?:" + _SAT_TAG + r"(?:\[\d+\])?:|(?:systemd|kernel)(?:\[\d+\])?: .*" + _SAT_WORDS + ")"
+# a line of any other log that is related: it names a Satellite component or subscription management
+MUST_REL = MUST_SAT + "|" + _SAT_WORDS + "|" + _RHSM_WORDS
+_SCOPE_RX = {}
+
+
+def _glob_rx(key, globs):
+    import fnmatch
+    if key not in _SCOPE_RX:
+        _SCOPE_RX[key] = re.compile("|".join("(?:%s)" % fnmatch.translate(g) for g in globs))
+    return _SCOPE_RX[key]
+
+
+def scope_must(scope, rel):
+    """The pattern a line of this file must also match to count in this scope, or None when every line counts.
+    'satellite': the system logs count only for lines of a Satellite unit. 'satrhel': Satellite's logs and the
+    subscription-management logs count whole; any other log only for lines that name Satellite or subscriptions."""
+    if scope == "satellite":
+        return MUST_SAT if _glob_rx("sys", SYS_GLOBS).match(rel) else None
+    if scope == "satrhel":
+        return None if _glob_rx("own", SAT_GLOBS + RHSM_GLOBS).match(rel) else MUST_REL
+    return None
 
 
 ARCHIVE = re.compile(r"\.(zst|zip)$")                  # not read; .gz / .xz / .bz2 rotated logs are read through the stdlib
@@ -12072,14 +17498,132 @@ def families(t, rels_sizes):
     return out
 
 
+# Satellite 6.20 (containerized): the services log to the journal; sos writes one journal file per unit, and PostgreSQL
+# keeps its logs in its data volume. On such a report these are Satellite logs too (preset id -> what it adds).
+SEARCH_620 = {"satellite": ("units", "var/lib/pgsql/data/userdata/log/*", "var/log/foremanctl/*"),
+              "satrhel": ("units", "var/lib/pgsql/data/userdata/log/*", "var/log/foremanctl/*"),
+              "logs": ("units", "var/lib/pgsql/data/userdata/log/*", "var/log/foremanctl/*"),
+              "foreman": ("foreman", "foreman_proxy", "var/log/foremanctl/*", "sos_commands/foremanctl/foremanctl_health"), "pulp": ("pulpcore",),
+              "candlepin": ("candlepin",), "postgresql": ("var/lib/pgsql/data/userdata/log/*",)}
+PRESET_NAMES_620 = {"foreman": "Foreman (the foreman, Dynflow and smart proxy journal files, foremanctl logs)", "pulp": "Pulp / system logs (journal, messages, the pulp journal files)",
+                    "candlepin": "Candlepin (its journal file)", "postgresql": "PostgreSQL logs (one file per weekday, in the data volume)"}
+# (the httpd preset stays var/log/httpd/*: on 6.20 the Satellite virtual hosts log to the journal under the tags httpd-ssl-access and
+# httpd-ssl-error, which have no file of their own; the Satellite presets find them in the system logs)
+
+
+def is_620(t):
+    """containerized(t), asked once per tree."""
+    if "_is620" not in t.__dict__:
+        t._is620 = bool(containerized(t))
+    return t._is620
+
+
+def sat_unit_files(t):
+    """The per-unit journal files of the Satellite units (sos_commands/<plugin>/journalctl_--no-pager_--unit_<unit>)."""
+    return sorted(set(r for u, r in unit_journals(t) if _J620_FILE.match(u)))
+
+
+DUP_VERIFY_MAX = 256 * 1024 * 1024       # a unit journal file up to this size is read to know its lines one by one
+_DUP_LINE = re.compile(r"^([A-Z][a-z]{2}) ([ 0-9][0-9]) ([0-9:]{8}) [^ ]+ (.*)$")
+_DUP_KEYS = {}
+
+
+def _dup_key(l):
+    """A journal or syslog line without what differs between the copies of it: the host name (the journal writes the full
+    name, rsyslog the short one) and the padding of the day ('Dec 08' and 'Dec  8')."""
+    m = _DUP_LINE.match(l)
+    if not m:
+        return None
+    text = m.group(4).rstrip()
+    if "#0" in text:                 # rsyslog writes a control character as #ooo (a tab is #011); the journal file has the character
+        text = re.sub(r"#([0-3][0-7]{2})", lambda x: chr(int(x.group(1), 8)), text).rstrip()
+    return hash((m.group(1), int(m.group(2)), m.group(3), text))
+
+
+def dup_compile(spec, root):
+    """dup_windows' entries for one system log, ready to test lines with (is_dup)."""
+    keys = {}
+    for p, lo, hi, urel in spec:
+        if urel not in keys:
+            full = os.path.join(root, urel)
+            try:
+                kk = (full, os.path.getsize(full))
+            except OSError:
+                kk = None
+            if kk in _DUP_KEYS:
+                keys[urel] = _DUP_KEYS[kk]
+            elif kk is not None and kk[1] <= DUP_VERIFY_MAX:
+                s = set()
+                try:
+                    with open(full, "rb") as fh:
+                        for raw in fh:
+                            s.add(_dup_key(raw.decode("utf-8", "replace").rstrip("\n")))
+                    s.discard(None)
+                except OSError:
+                    s = None
+                _DUP_KEYS[kk] = keys[urel] = s
+            else:
+                keys[urel] = None
+    return [(re.compile(p), lo, hi, keys[urel]) for p, lo, hi, urel in spec]
+
+
+def is_dup(l, dupc, ref):
+    """True when this line of a system log is also in the journal file of its unit (which is searched too): the line
+    itself is looked up there. Only for a unit file too large to keep in memory is the time alone compared."""
+    for drx, lo, hi, keys in dupc:
+        if drx.match(l):
+            if keys is not None:
+                return _dup_key(l) in keys
+            w = parse_when(l[:20], ref)
+            return w is not None and lo <= w <= hi
+    return False
+
+
+def dup_windows(t, rels, ref):
+    """6.20: one Satellite line is in its unit's journal file, in the full journal and in var/log/messages. When the unit's
+    file is searched too, a system log leaves out the unit's lines that are in that file (the same time, tag, pid and
+    text): each line is counted once, in the unit's file; a line the unit's file does not hold stays.
+    {system log: [(pattern of the unit's lines, first, last, the unit's file)]}."""
+    if ref is None or not is_620(t):
+        return {}
+    ufiles = set(sat_unit_files(t))
+    units = [r for r in rels if r in ufiles]
+    sysl = [r for r in rels if _glob_rx("sys", SYS_GLOBS).match(r)]
+    if not units or not sysl:
+        return {}
+    spec = []
+    for r in units:
+        names = [re.sub(r"_$", "@", re.sub(r"\.service$", "", u)) for u, f in unit_journals(t) if f == r]
+        tags = [tg for un, tg in J620_UNITS if re.sub(r"\.service$", "", un) in names]
+        head, _ = t.read([r], limit=8192)
+        tail, _ = t.read([r], tail=True, limit=8192)
+        hl = [x for x in (head or "").splitlines() if x.strip()]
+        tl = [x for x in (tail or "").splitlines() if x.strip()]
+        lo = next((w for w in (parse_when(x[:20], ref) for x in hl[:50]) if w), None)
+        hi = next((w for w in (parse_when(x[:20], ref) for x in reversed(tl[-50:])) if w), None)
+        if tags and lo and hi:
+            spec.append(("%s(?:%s)\\[[0-9]+\\]: " % (J620_PRE, "|".join("(?:%s)" % x for x in tags)), lo, hi, r))
+    return dict((s, spec) for s in sysl) if spec else {}
+
+
 def preset_files(t, pid, rotated=True, dups=False):
     import fnmatch
     globs = next((g for p, _, g in PRESETS if p == pid), LOG_GLOBS)
     rx = [re.compile(fnmatch.translate(g)) for g in globs]
     noise = [] if pid == "everything" else [re.compile(fnmatch.translate(g)) for g in NOISE_GLOBS]
     full_j = t.exists("sos_commands/logs/journalctl_--no-pager")
+    units = set()
+    if pid in SEARCH_620 and is_620(t):
+        for g in SEARCH_620[pid]:
+            if "/" in g:
+                rx.append(re.compile(fnmatch.translate(g)))
+            else:                               # the unit files of one sos plugin, or of every Satellite unit
+                units.update(r for r in sat_unit_files(t) if g == "units" or r.startswith("sos_commands/%s/" % g))
     out = []
     for rel, full, size in t.files():
+        if rel in units:
+            out.append((rel, size))
+            continue
         if not any(r.match(rel) for r in rx) or any(r.match(rel) for r in noise):
             continue
         if ARCHIVE.search(rel) or (not rotated and ROTATED.search(rel)) or (COMPRESSED.search(rel) and log_family(rel) == rel):
@@ -12091,7 +17635,8 @@ def preset_files(t, pid, rotated=True, dups=False):
     return out
 
 
-# Ready-made searches. Each one only fills the search box; the pattern stays visible and editable.
+# Ready-made searches, in the "quick" menu. Each one only fills the search box; the pattern stays visible and editable.
+# The list is short on purpose: what the report is known to show is on the tab before any search (known_problems).
 QUICK = [
     ("errors", "errors", r"\b(ERROR|FATAL|CRITICAL|SEVERE|PANIC|Traceback)\b|\[[EF]\||\b\w*(Error|Exception)\b|level=(error|fatal)", True,
      r"#011from |^\s+(from|at) |^\s*File \"|^\s*[0-9a-f]{8} \| |Use -l to set the terminal output log level", "upper-case ERROR/FATAL, Rails [E| lines, *Error / *Exception class names; traceback frame lines and installer help text hidden"),
@@ -12104,10 +17649,6 @@ QUICK = [
     ("memory", "memory", r"Out of memory|oom[-_]kill|invoked oom-killer|Killed process|Cannot allocate memory|OutOfMemoryError|Java heap space|MemoryError", False, "", "OOM killer and allocation failures"),
     ("database", "database", r"PG::\w+|DatabaseDisconnect|deadlock detected|too many (clients|connections)|remaining connection slots|could not connect to server|"
      r"terminating connection|unexpected zero page|duplicate key value|ActiveRecord::\w+(Error|Invalid)", False, "", "PostgreSQL errors seen from either side"),
-    ("permissions", "permissions", r"Permission denied|avc:\s+denied|EACCES|Operation not permitted|403 Forbidden|Access denied|SELinux is preventing", False, "", "file permissions, SELinux, HTTP 403"),
-    ("auth", "auth", r"authentication fail|Failed password|invalid (user|credentials|token)|Unauthorized|401 Unauthorized|token (has )?expired|LDAP|Kerberos|kinit", False, "", "logins, tokens, LDAP/Kerberos"),
-    ("services", "service failures", r"Main process exited|Failed with result|Failed to start|core dumped|segfault|start request repeated|entered failed state|Watchdog timeout", False, "", "systemd units that stopped or crashed"),
-    ("clock", "time sync", r"clock skew|time (jump|went backwards)|System clock wrong|chronyd.*(unsynchronised|no selectable|Can't synchronise)|ntpd.*(no servers|unreachable)", False, "", "clock and NTP/chrony trouble"),
 ]
 
 
@@ -12124,11 +17665,6 @@ QUICK_WORDS = {
     "memory": ["out of memory", "oom", "killed process", "cannot allocate memory", "outofmemoryerror", "java heap space", "memoryerror"],
     "database": ["pg::", "databasedisconnect", "deadlock detected", "too many ", "remaining connection slots", "could not connect to server",
                  "terminating connection", "unexpected zero page", "duplicate key value", "activerecord::"],
-    "permissions": ["permission denied", "avc:", "eacces", "operation not permitted", "403 forbidden", "access denied", "selinux is preventing"],
-    "auth": ["authentication fail", "failed password", "invalid ", "unauthorized", "token", "ldap", "kerberos", "kinit"],
-    "services": ["main process exited", "failed with result", "failed to start", "core dumped", "segfault", "start request repeated",
-                 "entered failed state", "watchdog timeout"],
-    "clock": ["clock skew", "time jump", "time went backwards", "system clock wrong", "chronyd", "ntpd"],
 }
 PREFILTER = dict((q[2], (q[3], QUICK_WORDS[q[0]])) for q in QUICK if q[0] in QUICK_WORDS)   # pattern -> (case, words)
 
@@ -12204,11 +17740,125 @@ def merge_hosts(pats, hrx, least=4, seen=None):
     return out
 
 
+# a second way a line starts with its time: '(2026-11-02 14:05:01): ' and '(Mon Nov  2 14:05:01 2026) '
+_KEY_LEAD = re.compile(r"^\(?(?:(?:[A-Z][a-z]{2} )?[A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d(?:\.\d+)?(?: \d{4})?"
+                       r"|\d{4}-\d\d-\d\d[ T]\d\d?:\d\d:\d\d(?:[.,]\d+)?)\)?:?\s*")
+_KEY_TAG = re.compile(r"^([\w@./-]+?)\[\d+\]:")            # 'pulpcore-api[1234]:' is 'pulpcore-api:' after every restart
+_KEY_PID = re.compile(r"\b(pid|process|thread|worker|tid)([=: #] ?)\d+\b", re.I)
+_KEY_AUDIT = re.compile(r"audit\(\d+\.\d+:\d+\)")
+
+
 def msgkey(s):
-    """Group key for 'distinct messages': timestamps and request ids off, ids and long numbers hidden, file names generalized."""
-    for rx, rep in NORMALIZE[:4]:
+    """Group key for 'distinct messages': timestamps, process numbers and request ids off, ids and long numbers hidden,
+    file names generalized."""
+    for rx, rep in NORMALIZE[:3]:
         s = rx.sub(rep, s)
+    s = _KEY_LEAD.sub("", s)
+    s = NORMALIZE[3][0].sub(NORMALIZE[3][1], s)
+    s = _KEY_TAG.sub(r"\1:", s)
+    s = _KEY_PID.sub(r"\1\2N", s)
+    s = _KEY_AUDIT.sub("audit(N)", s)
     return generalize_paths(squash(s))[:160]
+
+
+_TB_HEAD = re.compile(r"Traceback \(most recent call last\):\s*$")
+_TB_FRAME = re.compile(r"^\s+(?:raise\b|File \")")
+_TB_SKIP = ("During handling of the above exception", "The above exception was the direct cause")
+_MSG_TAG = re.compile(r"^[^\s:\[]+(?:\[\d+\])?: ?")
+_BARE_KEY = re.compile(r"^\[[A-Z]\|[^|\]]*\|ID\]\s*$")
+_RAILS_ID = re.compile(r"\|([0-9a-f]{4,16})\]")
+
+
+def _msg_part(l):
+    """The line without its time, host and process name; the message's own leading spaces are kept (a traceback
+    frame is told by them)."""
+    m = NORMALIZE[1][0].match(l)                 # syslog: time, host, then 'name[pid]: '
+    if m:
+        return _MSG_TAG.sub("", l[m.end():], 1)
+    return l
+
+
+def hit_key(l, mm, text=None, le=0):
+    """The message a matching line belongs to. A traceback's first line, and a 'raise' or 'File' line inside one,
+    count for the error line that ends the traceback; an empty Rails [F|app|id] line counts for the next line of the
+    same request that says something. `text` and `le` (the end of the line in it) let it look ahead."""
+    if len(l) <= 200:
+        kk = msgkey(l)
+    else:                                   # a long line: the part around the match, never starting inside the timestamp
+        m0 = NORMALIZE[0][0].match(l) or NORMALIZE[1][0].match(l) or NORMALIZE[2][0].match(l)
+        kk = msgkey(l[max(m0.end() if m0 else 0, mm.start() - 40):mm.end() + 120])
+    if text is None:
+        return kk
+    part = _msg_part(l)
+    if _TB_HEAD.search(part) or _TB_FRAME.match(part):
+        q = le + 1
+        for _ in range(80):
+            if q >= len(text):
+                break
+            e = text.find("\n", q)
+            e = len(text) if e < 0 else e
+            nl = text[q:e]
+            q = e + 1
+            p = _msg_part(nl)
+            if not p.strip() or p[0] in " \t" or _TB_HEAD.search(p) or p.startswith(_TB_SKIP):
+                continue
+            return msgkey(nl)
+    elif _BARE_KEY.match(kk):
+        rid = _RAILS_ID.search(l)
+        q = le + 1
+        for _ in range(6):
+            if not rid or q >= len(text):
+                break
+            e = text.find("\n", q)
+            e = len(text) if e < 0 else e
+            nl = text[q:e]
+            q = e + 1
+            if rid.group(0) not in nl:
+                break
+            k2 = msgkey(nl)
+            if not _BARE_KEY.match(k2):
+                return k2
+    return kk
+
+
+MSG_ROWS = 400          # distinct messages sent to the page: the most recent and the most frequent ones
+
+
+def message_rows(pats, seen, info, hrx, least=4):
+    """The distinct messages of a search as rows: {"key", "n", "hosts", "first", "last", "logs", "days", "sample"},
+    most recent first. Messages that differ only in a host name are one row when `least` or more names occur
+    (as in merge_hosts). `info` holds, per message, the logs it is in, hits per day and its newest line."""
+    by = {}
+    for k, v in pats.items():
+        by.setdefault(hrx.sub("HOST", k), []).append((k, v))
+    rows = []
+
+    def row(key, items, hosts):
+        firsts = [seen[k][0] for k, _ in items if k in seen]
+        lasts = [seen[k][1] for k, _ in items if k in seen]
+        logs, days, sample = set(), {}, None
+        for k, _ in items:
+            x = info.get(k)
+            if not x:
+                continue
+            logs.update(x["logs"])
+            for d, c in x["days"].items():
+                days[d] = days.get(d, 0) + c
+            if x["sample"] and (sample is None or x["sample"][0] > sample[0]):
+                sample = x["sample"]
+        dk = sorted(days)[-31:]
+        return {"key": key, "n": sum(v for _, v in items), "hosts": hosts, "first": min(firsts) if firsts else "", "last": max(lasts) if lasts else "",
+                "logs": sorted(logs), "days": [[d, days[d]] for d in dk], "sample": list(sample[1:]) if sample else None}
+    for m, items in by.items():
+        if len(items) >= least and any(k != m for k, _ in items):
+            rows.append(row(m, items, len(items)))
+        else:
+            rows.extend(row(k, [(k, v)], 0) for k, v in items)
+    recent = sorted(rows, key=lambda p: (p["last"], p["n"]), reverse=True)
+    if len(rows) > MSG_ROWS:
+        keep = set(id(p) for p in recent[:MSG_ROWS * 5 // 8]) | set(id(p) for p in sorted(rows, key=lambda p: -p["n"])[:MSG_ROWS * 5 // 8])
+        recent = [p for p in recent if id(p) in keep][:MSG_ROWS]
+    return recent, len(rows)
 
 
 _LINE_INDEX = {}
@@ -12298,6 +17948,9 @@ ERR_LOGS = [("production.log", ["var/log/foreman/production.log"]), ("proxy.log"
             ("rhsm.log", ["var/log/rhsm/rhsm.log"])]
 
 
+ERR_620 = {"production.log": "prod", "proxy.log": "proxy", "candlepin.log": "candlepin"}
+
+
 def error_pattern(err):
     """A task's error text as a pattern for the logs: the exception class in front is left out (logs often print the
     message alone), the first 80 characters are kept, and every run of digits matches any number."""
@@ -12323,8 +17976,16 @@ def error_where(t, ctx, err):
     rx = re.compile(pat)
     ref = ref_time(ctx)
     out = []
+    sysrel = t.first(ERR_LOGS[3][1], largest=True)
     for name, cands in ERR_LOGS:
         text, rel = t.read(cands, tail=True, limit=LOG_READ, largest=True)
+        if text is None and name in ERR_620 and ctx.get("containerized"):
+            # 6.20: the log is the unit's journal file. When its lines are read from the system log instead, the
+            # 'system log' row below already counts them.
+            j = j620_read(t, ctx, ERR_620[name])
+            if j and j["n"] and j["rel"] != sysrel:
+                text, rel = t.read([j["rel"]], tail=True, limit=LOG_READ)
+                name = "%s (6.20: the unit's journal file)" % name
         if text is None:
             continue
         n, first, last, newest = 0, None, None, None
@@ -12357,6 +18018,286 @@ def error_where(t, ctx, err):
 
 AROUND_LOGS = ["var/log/foreman/production.log", "var/log/foreman-proxy/proxy.log", "var/log/messages", "sos_commands/logs/journalctl_--no-pager",
                "var/log/foreman-installer/satellite.log", "var/log/foreman-installer/capsule.log", "var/log/candlepin/candlepin.log"]
+
+
+# Satellite 6.20: a task's lines are in the system log, the full journal and the units' journal files (there is no
+# production.log). The unit files often hold minutes only, so a time alone lands on whatever program wrote next; the
+# task's own ids are looked for first.
+AROUND_OWN_620 = re.compile(J620_PRE + r"(?:foreman|dynflow-sidekiq[a-z0-9@._-]*)\[[0-9]+\]: ")
+AROUND_SAT_620 = re.compile(J620_PRE + r"(?:foreman|foreman-proxy|dynflow-sidekiq[a-z0-9@._-]*|pulp-api|pulp-content|pulp-worker(?:-[0-9]+)?|candlepin)\[[0-9]+\]: ")
+AROUND_SCAN = 400000            # lines read forward from the task's time to find the first Foreman or Dynflow line
+
+
+def around_sources(t):
+    """The logs a task's time and ids are looked up in. 6.19: AROUND_LOGS. 6.20: the system log, the full journal, the
+    Satellite units' journal files and the foremanctl logs: [(file, kind)], kind 'sys', 'unit' or 'ctl'."""
+    if not is_620(t):
+        return [(r, "log") for r in AROUND_LOGS if t.exists(r)]
+    return ([(r, "sys") for r in (J620_MSGS, J620_FULL) if t.exists(r)] + [(r, "unit") for r in sat_unit_files(t)]
+            + [(r, "ctl") for r in sorted(t.glob("var/log/foremanctl/*.log"))])
+
+
+def around_label(t):
+    """The 6.20 sources of around_sources in words, for the link that starts the lookup ('' on any other report)."""
+    if not is_620(t):
+        return ""
+    src = around_sources(t)
+    nu, nc = sum(1 for _, k in src if k == "unit"), sum(1 for _, k in src if k == "ctl")
+    bits = [("the full journal" if r == J620_FULL else r) for r, k in src if k == "sys"]
+    if nu:
+        bits.append("the %d unit journal file%s" % (nu, "" if nu == 1 else "s"))
+    if nc:
+        bits.append("%d foremanctl log%s" % (nc, "" if nc == 1 else "s"))
+    return ", ".join(bits[:-1]) + (" and " if len(bits) > 1 else "") + bits[-1] if bits else ""
+
+
+def id_lines(full, own, req, when=None, ref=None, tagged=True):
+    """The lines of one log that carry a task's ids. own: its task id and execution plan id (whole UUIDs). req: the id of
+    the request that started it (a UUID; the lines carry its first 8 characters as [I|bac|1a2b3c4d], csid=1a2b3c4d or
+    pulp [1a2b3c4d-…]), which every task of that request shares. Only lines of Foreman, Dynflow, the smart proxy, Pulp
+    and Candlepin count when the line has a journal prefix. {own: n, ownline, ownat, req: n, reqline, reqat}: req
+    counts the lines that carry the request id and none of the task's own; reqline is the first of them at or after
+    `when` (else the first)."""
+    import bisect
+    own = [x for x in own if x]
+    r8 = (req or "")[:8].lower()
+    out = {"own": 0, "ownline": 0, "ownat": "", "req": 0, "reqline": 0, "reqat": ""}
+    if not own and not r8:
+        return out
+    offs = line_index(full)
+    rrx = re.compile(REQ_ANY % ((re.escape(r8),) * 5)) if r8 else None
+    pre = re.compile(J620_PRE + r"[^\s\[:]+(?:\[[0-9]+\])?: ")
+    needles = [x.encode() for x in own] + ([r8.encode()] if r8 else [])
+    first_req, late_req = None, None
+    hits = {}
+    if COMPRESSED.search(full):
+        chunks = [(0, _decompressed(full))]
+    else:
+        def rd():
+            pos = 0
+            with open(full, "rb") as fh:
+                while True:
+                    buf = fh.read(32 * 1024 * 1024)
+                    if not buf:
+                        return
+                    if len(buf) == 32 * 1024 * 1024:
+                        buf += fh.readline()
+                    yield pos, buf
+                    pos += len(buf)
+        chunks = rd()
+    for base, buf in chunks:
+        for k, nd in enumerate(needles):
+            i = buf.find(nd)
+            while i >= 0:
+                ls = buf.rfind(b"\n", 0, i) + 1
+                le = buf.find(b"\n", i)
+                le = len(buf) if le < 0 else le
+                hits.setdefault(base + ls, (buf[ls:le], set()))[1].add(k < len(own))
+                i = buf.find(nd, le)
+    for off in sorted(hits):
+        raw, kinds = hits[off]
+        l = raw.decode("utf-8", "replace")
+        if tagged and pre.match(l) and not AROUND_SAT_620.match(l):
+            continue
+        n = bisect.bisect_right(offs, off)
+        if True in kinds:
+            out["own"] += 1
+            if not out["ownline"]:
+                w = parse_when(l[:60], ref)
+                out["ownline"], out["ownat"] = n, w.strftime("%Y-%m-%d %H:%M:%S") if w else ""
+        elif rrx is not None and rrx.search(pre.sub("", l, 1)):
+            out["req"] += 1
+            w = parse_when(l[:60], ref)
+            if first_req is None:
+                first_req = (n, w)
+            if late_req is None and when is not None and w is not None and w >= when - datetime.timedelta(seconds=2):
+                late_req = (n, w)
+    pick = late_req or first_req
+    if pick:
+        out["reqline"], out["reqat"] = pick[0], pick[1].strftime("%Y-%m-%d %H:%M:%S") if pick[1] else ""
+    return out
+
+
+def first_own_line(full, start, ref):
+    """The first Foreman or Dynflow line (by its journal tag) from line `start` (1-based) on: (line number, its time)
+    or (0, None)."""
+    lo = max(0, start - 1)
+    end = min(len(line_index(full)), lo + AROUND_SCAN)
+    while lo < end:
+        _, rows = read_lines(full, lo, min(end, lo + 5000))
+        if not rows:
+            break
+        for k, r in enumerate(rows):
+            if AROUND_OWN_620.match(r):
+                return lo + k + 1, parse_when(r[:60], ref)
+        lo += len(rows)
+    return 0, None
+
+
+def last_own_line(full, ref):
+    """The last Foreman or Dynflow line of a log: (line number, its time) or (0, None)."""
+    hi = len(line_index(full))
+    stop = max(0, hi - AROUND_SCAN)
+    while hi > stop:
+        lo = max(stop, hi - 5000)
+        _, rows = read_lines(full, lo, hi)
+        for k in range(len(rows) - 1, -1, -1):
+            if AROUND_OWN_620.match(rows[k]):
+                return lo + k + 1, parse_when(rows[k][:60], ref)
+        hi = lo
+    return 0, None
+
+
+AROUND_NEAR = 30                # minutes: a Foreman or Dynflow line this long after a task's start is not about that time
+_OWN_SPAN = {}
+
+
+def own_span(full, ref):
+    """(first, last) time of the Foreman and Dynflow lines of a log, kept while the file is unchanged."""
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None, None
+    key = (full, st.st_size, st.st_mtime)
+    if key not in _OWN_SPAN:
+        if len(_OWN_SPAN) > 64:
+            _OWN_SPAN.clear()
+        _OWN_SPAN[key] = (first_own_line(full, 1, ref)[1], last_own_line(full, ref)[1])
+    return _OWN_SPAN[key]
+
+
+def around_620(t, safe, when, ref, task=None):
+    """/around on a containerized report. For each source of around_sources: its span, the lines that carry the task's
+    ids (id_lines), and what it is for this task (cat):
+      hit     lines carry the task's id or plan id, or (no log has those) the id of its request
+      req     only lines of its request, while another log has the task's own lines
+      fb      the log's Foreman and Dynflow lines cover the time, none carries an id: the first such line at or after it
+      noid    the same, while another log has the task's own lines
+      gap     the log spans the time, but its next Foreman or Dynflow line is more than AROUND_NEAR minutes later
+      plain   another unit's log (or a foremanctl log) that covers the time without a line of the task
+      before / after   the log (for the system logs and the Foreman and Dynflow files: its Foreman and Dynflow lines)
+              starts after the time / ends before it
+      empty   no timed line in the file
+    task: {id, ext, req} of the task row, or None (a time alone). Returns (files, none): none is the sentence for a
+    time that no log holds."""
+    task = task or {}
+    own = [task.get("id") or "", task.get("ext") or ""]
+    fmt = lambda w: w.strftime("%Y-%m-%d %H:%M") if w else ""
+    minute = datetime.timedelta(minutes=1)
+    found = []
+    for rel, kind in around_sources(t):
+        full = safe(rel)
+        if not full:
+            continue
+        try:
+            r = line_at_time(full, when, ref)
+        except Exception as e:
+            r = {"error": str(e)}
+        r["file"], r["kind"] = rel, kind
+        found.append(r)
+        if "error" in r:
+            continue
+        fw, lw = parse_when(r.get("first") or ""), parse_when(r.get("last") or "")
+        if fw is None and lw is None:
+            r["cat"] = "empty"
+            continue
+        ownlog = kind == "sys" or (kind == "unit" and re.search(r"_--unit_(?:foreman(?:\.service)?|dynflow-sidekiq[^_]*)(?:_--unit_|$)", rel))
+        if ownlog:                                  # what counts for a task is how far the Foreman and Dynflow lines reach, not the file's first line
+            of, ol = own_span(full, ref)
+            r["span"] = "Foreman and Dynflow lines"
+            fw, lw = of, ol
+            r["first"], r["last"] = fmt(of), fmt(ol)
+        r["cat"] = ("empty" if fw is None else "before" if when < fw - minute else "after" if (lw and when > lw + minute) else "plain")
+        if kind != "ctl" and (own[0] or own[1] or task.get("req")):
+            try:
+                r.update(id_lines(full, own, task.get("req"), when, ref))
+            except Exception as e:
+                r["iderr"] = "%s: %s" % (type(e).__name__, e)
+        if r.get("own") or r.get("req"):
+            r["cat"] = "hit"
+        elif r["cat"] == "plain" and ownlog:
+            n, w = first_own_line(full, r["line"], ref)
+            if n and w is not None and w <= when + datetime.timedelta(minutes=AROUND_NEAR):
+                r["cat"], r["fb"], r["fbat"] = "fb", n, w.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                r["cat"], r["fb"], r["fbat"] = "gap", n, w.strftime("%Y-%m-%d %H:%M:%S") if w else ""
+    if any(r.get("own") for r in found):            # the task's own lines are found: the rest does not lead the list
+        for r in found:
+            if r.get("cat") == "hit" and not r.get("own"):
+                r["cat"] = "req"
+            elif r.get("cat") == "fb":
+                r["cat"] = "noid"
+    order = {"hit": 0, "req": 2, "fb": 1}
+    found.sort(key=lambda r: (order.get(r.get("cat"), 3), 0 if r.get("own") else 1))       # stable: the sources keep their order inside a kind
+    none = ""
+    if not any(r.get("cat") in ("hit", "req", "fb") for r in found):
+        def cover(rs):
+            a = [parse_when(r["first"]) for r in rs if r.get("first") and r.get("span")]
+            b = [parse_when(r["last"]) for r in rs if r.get("last") and r.get("span")]
+            a, b = [x for x in a if x], [x for x in b if x]
+            return when_span(min(a), max(b)) if a and b else ""
+        j = cover([r for r in found if r["kind"] == "unit" or r["file"] == J620_FULL])
+        m = cover([r for r in found if r["file"] == J620_MSGS])
+        bits = [x for x in (("the journal files cover %s" % j) if j else "", ("%s %s" % (J620_MSGS, m)) if m else "") if x]
+        early = any(r.get("cat") == "before" for r in found)
+        none = "no Satellite log in this report %s %s%s" % ("reaches back to" if early else "has Foreman or Dynflow lines at", when.strftime("%Y-%m-%d %H:%M:%S"),
+                                                             (": " + ", ".join(bits) + " (their Foreman and Dynflow lines)") if bits else "")
+    return found, none
+
+
+# ---- a result line -> its task: the id lookup of id_lines, the other way round ----
+LINE_TASKS_MAX = 12             # ids kept for one line
+LINE_TASKS_READ = 6000          # characters of a line that are looked at (a table row can be megabytes long)
+_LINE_PRE = re.compile(J620_PRE + r"[^\s\[:]+(?:\[[0-9]+\])?: ")
+
+
+def task_index(rows):
+    """What ties an id on a log line to a row of the task table. own: {task id or execution plan id: task id};
+    req: the first 8 characters of every request id a task stores (the web or API call that started it: its lines and
+    the task's own lines carry them as [I|app|1a2b3c4d], csid=1a2b3c4d or pulp [1a2b3c4d-…]); reqfull: those ids whole.
+    None when no row has an id."""
+    own, req, full = {}, set(), set()
+    for r in rows or []:
+        tid = str(r.get("id") or "")
+        if not tid:
+            continue
+        own[tid.lower()] = tid
+        ext = str(r.get("ext") or "").lower()
+        if ext:
+            own.setdefault(ext, tid)
+        rq = str(r.get("req") or "").lower()
+        if len(rq) >= 8:
+            req.add(rq[:8])
+            full.add(rq)
+    return {"own": own, "req": req, "reqfull": full} if own else None
+
+
+def line_tasks(line, tix):
+    """The tasks a log line belongs to, by the ids it carries. A task id or an execution plan id on the line: [task id, …]
+    (the line is that task's own). Else the id of a request that tasks store, in one of the forms of REQ_ID_RX (read
+    behind a journal or syslog prefix, as id_lines reads them) or written out whole: ['~1a2b3c4d'], which stands for
+    every task of that request. Else []: a line without such an id belongs to no task."""
+    if not tix:
+        return []
+    l = line[:LINE_TASKS_READ]
+    own, reqs = [], []
+    if "-" in l:
+        for m in UUID_RX.finditer(l.lower()):
+            u = m.group(0)
+            tid = tix["own"].get(u)
+            if tid:
+                if tid not in own:
+                    own.append(tid)
+            elif u in tix["reqfull"] and "~" + u[:8] not in reqs:
+                reqs.append("~" + u[:8])
+    if own:
+        return own[:LINE_TASKS_MAX]
+    if tix["req"]:
+        for m in REQ_ID_RX.finditer(_LINE_PRE.sub("", l, 1)):
+            r8 = next(x for x in m.groups() if x)
+            if r8 in tix["req"] and "~" + r8 not in reqs:
+                reqs.append("~" + r8)
+    return reqs[:LINE_TASKS_MAX]
 
 
 _YEAR_CUT = {}
@@ -12540,6 +18481,10 @@ def scan_part(job):
     import time
     root, rel, start, end, pre, pattern, case, context, exclude, since, until, ref, per_file, deadline, group_limit, max_hits = job[:16]
     ycut = job[16] if len(job) > 16 else 0
+    must_p, msgf, hrx_p = (job[17], job[18], job[19]) if len(job) > 19 else (None, None, None)
+    must = re.compile(must_p, re.I) if must_p else None          # scope: a line of this file counts only when it also matches this
+    hrxc = re.compile(hrx_p, re.I) if hrx_p else None            # one message asked for: host names read as HOST, as in its row
+    dupc = dup_compile(job[20], root) if len(job) > 20 and job[20] and ref is not None else None     # 6.20 (dup_windows)
     consumed = start
     rx = re.compile(pattern, 0 if case else re.I)
     rxm = re.compile(pattern, (0 if case else re.I) | re.M)        # over a whole piece: ^ and $ at every line
@@ -12557,7 +18502,9 @@ def scan_part(job):
             rxl = None
     xr = re.compile(exclude, 0 if case else re.I) if exclude else None
     res = {"rel": rel, "start": start, "n": 0, "blocks": [], "pats": {}, "lines": 0, "cut": False, "full": False, "binary": False, "error": False,
-           "hours": {}, "seen": {}}   # hits per hour of the line's own time; first/last time per distinct message
+           "hours": {}, "seen": {}, "pinfo": {}, "filtered": 0}   # hits per hour of the line's own time; first/last time, hits per day and newest line per distinct message; hits the scope left out
+    if dupc:
+        res["merged"] = 0                       # 6.20: hits left out here because the unit's own journal file has them
     if time.time() > deadline:     # queued behind the budget: not started, so the search ends when the budget does
         res["cut"] = True
         return res
@@ -12583,7 +18530,7 @@ def scan_part(job):
         prev_tail = [(-len(pl) + k, x) for k, x in enumerate(pl)]
     left = None if end is None else end - start - len(head)
     blocks = collections.deque()
-    pats, hours, seen = res["pats"], res["hours"], res["seen"]
+    pats, hours, seen, pinfo = res["pats"], res["hours"], res["seen"], res["pinfo"]
     nblk_hits, after, n, cut, i, rest, hits_seen = 0, 0, 0, False, 0, head, 0
     last_idx = -1
     while True:
@@ -12678,6 +18625,17 @@ def scan_part(job):
                     continue
             if xr and xr.search(l):
                 continue
+            if must is not None and not must.search(l):
+                res["filtered"] += 1
+                continue
+            if dupc and is_dup(l, dupc, ref):
+                res["merged"] += 1
+                continue
+            kk = None
+            if msgf is not None or n < group_limit:
+                kk = hit_key(l, mm, text, le)
+                if msgf is not None and (hrxc.sub("HOST", kk) if hrxc else kk) != msgf:
+                    continue
             if after > 0 and blocks:                # the lines after the previous hit, up to this one
                 got = lines_between(last_end + 1, ls, last_idx + 1, after) if last_end is not None else lines_between(0, ls, i, after)
                 blocks[-1].extend((j, x, False) for j, x in got)
@@ -12704,12 +18662,14 @@ def scan_part(job):
             if n > max_hits:
                 break
             if n <= group_limit:
-                if len(l) <= 200:
-                    kk = msgkey(l)
-                else:                               # a long line: the part around the match, never starting inside the timestamp
-                    m0 = NORMALIZE[0][0].match(l) or NORMALIZE[1][0].match(l) or NORMALIZE[2][0].match(l)
-                    kk = msgkey(l[max(m0.end() if m0 else 0, mm.start() - 40):mm.end() + 120])
+                if kk is None:
+                    kk = hit_key(l, mm, text, le)
                 pats[kk] = pats.get(kk, 0) + 1
+                pi = pinfo.get(kk)
+                if pi is None:
+                    pi = pinfo[kk] = [L, l[:400], {}]
+                else:
+                    pi[0], pi[1] = L, l[:400]
                 if w is None and ls >= old_idx:
                     w = parse_when(l[:80], ref)
                     q = ls
@@ -12723,6 +18683,7 @@ def scan_part(job):
                 if w is not None:
                     ws = "%04d-%02d-%02d %02d:%02d" % (w.year, w.month, w.day, w.hour, w.minute)
                     hours[ws[:13]] = hours.get(ws[:13], 0) + 1
+                    pi[2][ws[:10]] = pi[2].get(ws[:10], 0) + 1
                     sn = seen.get(kk)
                     if sn is None:
                         seen[kk] = [ws, ws]
@@ -12850,23 +18811,24 @@ _SEARCH_LOCK = None
 
 
 def search_files(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=200000, per_file=200, big=None,
-                 group_limit=50000, exclude="", since=None, until=None, ref=None, parallel=True):
+                 group_limit=200000, exclude="", since=None, until=None, ref=None, parallel=True, scope="", msg=None, msg_hosts=False, tasks=None):
     """One search at a time: the parts of a search share one hit counter. Returns the whole result."""
-    for ev in search_stream(t, pattern, rels, case, context, budget, max_hits, per_file, big, group_limit, exclude, since, until, ref, parallel):
+    for ev in search_stream(t, pattern, rels, case, context, budget, max_hits, per_file, big, group_limit, exclude, since, until, ref, parallel, scope, msg, msg_hosts, tasks):
         if ev[0] == "done":
             return ev[1]
 
 
 def search_stream(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=200000, per_file=200, big=None,
-                  group_limit=50000, exclude="", since=None, until=None, ref=None, parallel=True):
+                  group_limit=200000, exclude="", since=None, until=None, ref=None, parallel=True, scope="", msg=None, msg_hosts=False, tasks=None):
     """Like search_files, but yields ("group", group, counts) as each log (with its rotated copies) is finished,
-    then ("done", result). The final result is the same as search_files returns."""
+    then ("done", result). The final result is the same as search_files returns. tasks: a task_index; the lines shown
+    that carry one of its ids are then named in each group's "tk" ({"file:line": line_tasks})."""
     global _SEARCH_LOCK
     import threading
     if _SEARCH_LOCK is None:
         _SEARCH_LOCK = threading.Lock()
     with _SEARCH_LOCK:
-        for ev in _search_iter(t, pattern, rels, case, context, budget, max_hits, per_file, big, group_limit, exclude, since, until, ref, parallel):
+        for ev in _search_iter(t, pattern, rels, case, context, budget, max_hits, per_file, big, group_limit, exclude, since, until, ref, parallel, scope, msg, msg_hosts, tasks):
             yield ev
 
 
@@ -12884,11 +18846,14 @@ def _trim_group(g, per_file, context):
         while lo > 0 and g["lines"][lo - 1][0] is not None and g["lines"][lo - 1][3] == g["lines"][keep][3] and not g["lines"][lo - 1][2] and keep - lo < context:
             lo -= 1
         g["lines"] = g["lines"][lo:]
+        if g.get("tk"):                             # the task ids of the lines that are left
+            left = set("%s:%d" % (g["members"][l[3]], l[0]) for l in g["lines"] if l[0] is not None and l[2])
+            g["tk"] = dict((k, v) for k, v in g["tk"].items() if k in left)
     g["shown"] = sum(1 for l in g["lines"] if l[2])
 
 
 def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=200000, per_file=200, big=None,
-                 group_limit=50000, exclude="", since=None, until=None, ref=None, parallel=True):
+                 group_limit=200000, exclude="", since=None, until=None, ref=None, parallel=True, scope="", msg=None, msg_hosts=False, tasks=None):
     """Search the given files. Rotated/dated copies of one log come back as one group (oldest file first),
     showing the newest `per_file` matches of that group. Files, and parts of big files, are searched in parallel
     worker processes; the result is the same as searching them one after another. Each log group is yielded
@@ -12910,6 +18875,9 @@ def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=
     fams = families(t, list(sizes.items()))
     fams.sort(key=lambda kv: sum(sz for _, sz in kv[1]))      # smallest first: the time budget reaches the most logs
     skipped, jobs, order = [], [], []
+    hrx = host_rx(t)
+    hrx_p = hrx.pattern if msg is not None and msg_hosts else None
+    dupw = dup_windows(t, list(sizes), ref)        # 6.20: the lines a unit's own journal file holds are counted there only
     # No file is left out for its size. A file the budget cuts off is reported as not searched yet, and "continue"
     # asks for it again; the budget then stretches with the size of the first file, so every round finishes at least one.
     first_size = min([sz for _, m in fams[:1] for _, sz in m] or [0])
@@ -12924,7 +18892,8 @@ def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=
             ycut = file_year_cut(full, ref)        # a date in a year-less log names one day only in its last 12 months
             parts = [(0, None, 0)] if COMPRESSED.search(rel) or size <= SPLIT else _part_bounds(full, size, context)
             for st, en, pre in parts:
-                jobs.append((t.root, rel, st, en, pre, pattern, case, context, exclude, since, until, ref, per_file, deadline, group_limit, max_hits, ycut))
+                jobs.append((t.root, rel, st, en, pre, pattern, case, context, exclude, since, until, ref, per_file, deadline, group_limit, max_hits, ycut,
+                             scope_must(scope, rel), msg, hrx_p) + ((dupw[rel],) if rel in dupw else ()))
     nparts = {}
     for jb in jobs:
         nparts[jb[1]] = nparts.get(jb[1], 0) + 1
@@ -12952,7 +18921,8 @@ def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=
             yield scan_part(jb)
 
     by_rel = {}
-    seen_all, hours_all = {}, {}
+    seen_all, hours_all, info_all = {}, {}, {}
+    state_f = {"filtered": 0}
     groups, pats, counts, total, scanned, stopped, done = [], {}, {}, 0, 0, "", set()
     gmap = {}
     unscanned = []
@@ -12980,12 +18950,23 @@ def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=
                     jj = j + base
                     if jj not in ent or h:
                         ent[jj] = (x, h or ent.get(jj, ("", False))[1])
+            state_f["filtered"] += r.get("filtered", 0)
+            state_f["merged"] = state_f.get("merged", 0) + r.get("merged", 0)
             for k, v in r["pats"].items():
                 if state["total"] + n <= group_limit or k in pats:
                     pats[k] = pats.get(k, 0) + v
                     sn, so = r.get("seen", {}).get(k), seen_all.get(k)
                     if sn:
                         seen_all[k] = [min(sn[0], so[0]), max(sn[1], so[1])] if so else list(sn)
+                    pi = r.get("pinfo", {}).get(k)
+                    if pi:
+                        x = info_all.setdefault(k, {"logs": set(), "days": {}, "sample": None})
+                        x["logs"].add(fam)
+                        for d_, c_ in pi[2].items():
+                            x["days"][d_] = x["days"].get(d_, 0) + c_
+                        when_ = (sn[1] if sn else "")
+                        if x["sample"] is None or when_ >= x["sample"][0]:
+                            x["sample"] = (when_, rel, pi[0] + base + 1, clean(pi[1], 300))
             for k, v in r.get("hours", {}).items():
                 hours_all[k] = hours_all.get(k, 0) + v
             base += r["lines"]
@@ -13015,6 +18996,11 @@ def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=
                 if bi:
                     shown.append([None, "", False, mi])
                 shown.extend([j + 1, around(x, rxs) if h else clean(x, 300), h, mi] for j, x, h in blk)
+                if tasks:                           # the whole line is read here: what the page shows of it can be cut
+                    for j, x, h in blk:
+                        ids = line_tasks(x, tasks) if h else None
+                        if ids:
+                            g.setdefault("tk", {})["%s:%d" % (rel, j + 1)] = ids
             g["lines"].extend(shown)
             g["n"] += n
             state["total"] += n
@@ -13039,9 +19025,15 @@ def _search_iter(t, pattern, rels, case=False, context=1, budget=25.0, max_hits=
         stopped = "time budget of %d s reached" % budget
     skipped_set = set(r for r, _ in skipped)
     unscanned = [r for r in sizes if r not in done and r not in skipped_set and r in set(unscanned)] if stopped else []
-    yield "done", {"hits": total, "files_hit": sum(len(g["members"]) for g in groups), "files_scanned": scanned, "ms": int((time.time() - t0) * 1000), "cs": case,
+    rows, npat = message_rows(pats, seen_all, info_all, hrx)
+    done_ = {"hits": total, "files_hit": sum(len(g["members"]) for g in groups), "files_scanned": scanned, "ms": int((time.time() - t0) * 1000), "cs": case,
                    "unscanned": unscanned, "unscanned_bytes": sum(sizes[r] for r in unscanned),
-                   "groups": groups, "counts": counts, "patterns": merge_hosts(pats, host_rx(t), seen=seen_all)[:20], "when": when_counts(hours_all), "skipped": skipped, "stopped": stopped}
+                   "groups": groups, "counts": counts, "patterns": merge_hosts(pats, hrx, seen=seen_all)[:20], "when": when_counts(hours_all), "skipped": skipped, "stopped": stopped,
+                   "messages": rows, "npat": npat, "capped": total > max_hits or "more than" in stopped, "filtered": state_f["filtered"],
+                   "counted": sum(pats.values())}
+    if state_f.get("merged"):
+        done_["merged"] = state_f["merged"]
+    yield "done", done_
 
 
 # ---- all words: in any order on one line, or anywhere in one request ----
@@ -13106,9 +19098,138 @@ def word_counts(t, rels, words, case=False, budget=10.0, **kw):
     """How many lines each word matches on its own, to show which word is too common or matches nothing."""
     out = []
     for w in words:
-        d = search_files(t, w, rels, case=case, context=0, budget=budget / max(1, len(words)), per_file=1, max_hits=10 ** 9, parallel=False, **kw)
+        d = search_files(t, w, rels, case=case, context=0, budget=budget / max(1, len(words)), per_file=1, max_hits=10 ** 9, parallel=False, group_limit=0, **kw)
         out.append([w, d.get("hits", 0), bool(d.get("stopped"))])
     return out
+
+
+# ---- known problems: the catalog's hits and a local file of learned messages ----
+# The learned file is the user's own, made outside this program from their past cases and the articles they read
+# (tools outside the source tree write it). It is read only when it exists; nothing from it is ever part of the program.
+LEARNED = {"path": None}
+LEARNED_MAX = 3000
+
+
+def learned_path():
+    return LEARNED["path"] or os.environ.get("SOSVIEW_SIGNATURES") or os.path.expanduser("~/.config/sosview/learned-signatures.json")
+
+
+def load_learned(path=None):
+    """The entries of the local learned-signatures file: [{"p": the message as shown, "f": the exact piece of it that is
+    counted, "m": what it usually means, "refs": [[kind, id, title]], "w": how many cases or articles it came from}].
+    A missing or broken file is an empty list: it must never stop a report."""
+    path = path or learned_path()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    out, seen = [], set()
+    for e in (d.get("signatures") if isinstance(d, dict) else d) or []:
+        if not isinstance(e, dict):
+            continue
+        f = e.get("f")
+        if not isinstance(f, str) or len(f.strip()) < 12 or "\n" in f or f in seen:
+            continue
+        seen.add(f)
+        refs = [[str(x) for x in r[:3]] for r in (e.get("refs") or []) if isinstance(r, (list, tuple)) and len(r) >= 2][:6]
+        out.append({"p": str(e.get("p") or f)[:300], "f": f, "m": str(e.get("m") or "")[:300], "refs": refs,
+                    "w": e["w"] if isinstance(e.get("w"), int) else 1})
+        if len(out) >= LEARNED_MAX:
+            break
+    return out
+
+
+def scan_learned(t, entries, ref=None, off=0, budget=20.0):
+    """Count each learned message in Satellite's current logs (rotated and compressed copies are left out, so the
+    count is quick): whole files, exact, case-sensitive. Returns [{"e": entry, "n", "first", "last", "files"}], found only."""
+    import time
+    if not entries:
+        return []
+    frags = sorted(set(e["f"].encode("utf-8") for e in entries))
+    rels = [r for r, _ in preset_files(t, "satellite", rotated=False) if not COMPRESSED.search(r)]
+    deadline = time.time() + budget
+    jobs = [(t.root, r, frags, False, deadline, ref, off) for r in rels]
+    results = []
+    pool = _pool() if len(jobs) > 1 and sum(t.size(r) for r in rels) > 64 * 1024 * 1024 else None
+    done = 0
+    if pool:
+        try:
+            for r in pool.imap_unordered(_count_file, jobs, chunksize=1):
+                results.append(r)
+                done += 1
+        except Exception:
+            results, done = [], 0
+    if not done:
+        results = [_count_file(jb) for jb in jobs]
+    tot = {}
+    for rel, counts, late, whens in results:
+        if counts is None:
+            continue
+        for f, (n, line) in counts.items():
+            if not n:
+                continue
+            x = tot.setdefault(f, {"n": 0, "first": None, "last": None, "files": []})
+            x["n"] += n
+            x["files"].append([rel, n, line])
+            wf, wl = (whens.get(f) or (None, None))[:2]
+            if wf and (x["first"] is None or wf < x["first"]):
+                x["first"] = wf
+            if wl and (x["last"] is None or wl > x["last"]):
+                x["last"] = wl
+    out = []
+    for e in entries:
+        x = tot.get(e["f"].encode("utf-8"))
+        if x:
+            out.append({"e": e, "n": x["n"], "first": x["first"].strftime("%Y-%m-%d %H:%M") if x["first"] else "",
+                        "last": x["last"].strftime("%Y-%m-%d %H:%M") if x["last"] else "", "files": sorted(x["files"], key=lambda z: -z[1])})
+    return out
+
+
+def _known_scope(files):
+    """Where a click on a known message has to search to find every counted line again."""
+    logs = _glob_rx("logs", LOG_GLOBS + SAT_GLOBS[-1:])
+    return "logs" if all(logs.match(f) for f in files) else "everything"
+
+
+def known_problems(ctx, kb=None):
+    """What the Search tab shows before any search: the messages in this report that are known to come with a problem.
+    Rows from the catalog's count (ctx["known"]) and from the learned file's (ctx["learned"]), most recent first:
+    {"t" text, "q" exact text to search, "n", "first", "last", "c" one known cause, "x" KCS, "refs", "src", "sc" scope,
+    "files"}. A string that also appears in normal operation is left out."""
+    rows = []
+    hits = (ctx.get("known") or {}).get("hits") or []
+    if hits and kb:
+        by = {}
+        for h in hits:
+            sg = kb["sigs"][h["i"]]
+            if sg.get("common"):
+                continue
+            # a string with a host placeholder shows the host this report's lines name, and the cause that fits that host
+            x = by.setdefault(sg["s"], {"t": h.get("shown") or sg["s"], "q": sg["f"], "n": 0, "first": "", "last": "",
+                                        "c": h["pcause"] if h.get("pcause") and h.get("hosts") else sg.get("c", ""), "x": sg.get("x") or [],
+                                        "refs": [], "src": "catalog", "files": [], "also": 0})
+            x["n"] += h["n"]
+            x["files"].append(h["file"])
+            x["also"] = max(x["also"], len(h.get("also") or []))
+            if h.get("first") and (not x["first"] or h["first"] < x["first"]):
+                x["first"] = h["first"]
+            if h.get("last") and h["last"] > x["last"]:
+                x["last"] = h["last"]
+        rows.extend(by.values())
+    have = set(r["q"] for r in rows)
+    for h in ctx.get("learned") or []:
+        e = h["e"]
+        if e["f"] in have or any(e["f"] in q or q in e["f"] for q in have):
+            continue                         # the catalog already counts this message
+        rows.append({"t": e["p"], "q": e["f"], "n": h["n"], "first": h["first"], "last": h["last"], "c": e["m"], "x": [],
+                     "refs": e["refs"], "src": "learned", "files": [f[0] for f in h["files"]], "also": 0, "w": e["w"]})
+    for r in rows:
+        r["files"] = sorted(set(r["files"]))
+        r["sc"] = _known_scope(r["files"])
+        r["files"] = [f.split("/")[-1] for f in r["files"]][:4] + (["+%d" % (len(r["files"]) - 4)] if len(r["files"]) > 4 else [])
+    rows.sort(key=lambda r: (r["last"], r["n"]), reverse=True)
+    return rows
 def _int(v, default=0):
     try:
         return max(0, min(50, int(v or default)))
@@ -13185,6 +19306,10 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
             tmps.append(etmp)
             roots["export"] = os.path.realpath(et) if et else None
         exports = [] if export else find_task_exports(src)
+        try:                                       # the user's own learned messages, when that local file exists
+            ctx["learned"] = scan_learned(t, load_learned(), ref=ref_time(ctx), off=ctx.get("utc_offset") or 0)
+        except Exception:                          # never in the way of the report
+            ctx["learned"] = []
         page = [render_html(ctx, secs, os.path.basename(src), serve=True, tasks=tasks, exports=export_offers(exports, src), t=t).encode("utf-8")]
         text = render_text(ctx, secs, full=True).encode("utf-8")
         slow = startup_summary([("tasks and page", time.time() - after_load)])
@@ -13229,6 +19354,13 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
     bound = {"port": 0}
     run_key = secrets.token_urlsafe(18)       # only the page opened with the printed address holds it
     runs = {}
+    shown_tasks = {"rows": (tasks or {}).get("rows"), "of": None, "ix": None}      # the task table the page shows (an export loaded later replaces it)
+
+    def task_ix():
+        """The index that ties a result line to a task of the page's task table (task_index), built once per table."""
+        if shown_tasks["of"] is not shown_tasks["rows"]:
+            shown_tasks["of"], shown_tasks["ix"] = shown_tasks["rows"], task_index(shown_tasks["rows"])
+        return shown_tasks["ix"]
 
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -13407,7 +19539,16 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
             if (qs.get("from") or [""])[0].strip() and not since or (qs.get("to") or [""])[0].strip() and not until:
                 return self._send({"error": "could not read the time window; write it like 2026-11-02 08:00, Nov 2 08:00 or 08:00"})
             opts = dict(case=(qs.get("cs") or ["0"])[0] == "1", context=_int((qs.get("ctx") or ["1"])[0], 0),
-                        exclude=(qs.get("x") or [""])[0], since=since, until=until, ref=ref)
+                        exclude=(qs.get("x") or [""])[0], since=since, until=until, ref=ref, scope=(qs.get("in") or [""])[0])
+            if (qs.get("msg") or [""])[0]:            # the lines of one distinct message (a row of the message list)
+                opts.update(msg=(qs.get("msg") or [""])[0], msg_hosts=(qs.get("mh") or ["0"])[0] == "1", group_limit=0)
+            if (qs.get("count") or ["0"])[0] == "1":  # how many hits only: for "N more in other logs"
+                opts.update(per_file=1, context=0, group_limit=0)
+            else:                                     # the lines shown that carry a task's id are named, so the page can link them to their task
+                try:
+                    opts["tasks"] = task_ix()
+                except Exception:                     # never in the way of the search
+                    pass
             # all words: w holds each word as a regex; near=req looks for them across the lines of one request
             words = [w for w in (qs.get("w") or [""])[0].split("\n") if w][:8]
             extra = {}
@@ -13426,7 +19567,7 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
                 if extra:
                     d.update(extra)
                 if words and len(words) > 1 and "hits" in d and (d["hits"] == 0 or d["hits"] > 2000):
-                    d["words"] = word_counts(t, rels, words, case=opts["case"], **dict((k, opts[k]) for k in ("exclude", "since", "until", "ref")))
+                    d["words"] = word_counts(t, rels, words, case=opts["case"], **dict((k, opts[k]) for k in ("exclude", "since", "until", "ref", "scope")))
                 return d
             if (qs.get("stream") or ["0"])[0] == "1":
                 return self._stream_search(q, rels, opts, post)
@@ -13486,7 +19627,7 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
             if u.path == "/health":
                 return self._send({"ok": True, "version": VERSION, "host": ctx["hostname"], "files": ctx.get("files")})
             if u.path == "/files":
-                fl = preset_files(t, g("preset", "logs"), True, g("dup") == "1")[:25000]
+                fl = preset_files(t, g("preset", DEFAULT_SCOPE), True, g("dup") == "1")[:25000]
                 fams = families(t, fl)[:6000]
                 return self._send({"families": [{"key": k, "size": human(sum(sz for _, sz in m)),
                                                  "members": [{"path": r, "size": human(sz), "note": t.tailed(r) and "tailed by sos"} for r, sz in m]}
@@ -13559,6 +19700,11 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
                     if ctx["utc_offset"]:
                         shift = "%s UTC is %s on this host (%s, from the clocks sos recorded)" % (
                             utc.strftime("%H:%M:%S"), when.strftime("%Y-%m-%d %H:%M:%S"), offset_text(ctx["utc_offset"], ctx.get("tz", "")))
+                if is_620(t):       # 6.20: the task's own lines first (its ids), in the logs that hold its time; what does not reach back is said
+                    row = next((r for r in ((sos_tasks or {}).get("rows") or []) if g("id") and r.get("id") == g("id")), None)
+                    found, none = around_620(t, self._safe, when, ref, row or ({"id": g("id")} if re.match(r"^[0-9a-f-]{36}$", g("id")) else None))
+                    return self._send({"when": when.strftime("%Y-%m-%d %H:%M:%S"), "shift": shift, "files": found, "c620": True, "none": none,
+                                       "ids": {"task": bool(row and row.get("id")), "plan": bool(row and row.get("ext")), "req": ((row or {}).get("req") or "")[:8]}})
                 found = []
                 for rel in AROUND_LOGS:
                     full = self._safe(rel)
@@ -13613,6 +19759,7 @@ def serve(src, export=None, port=0, open_browser=True, pair=None, diff=None, ori
                     tmps.append(etmp)
                     roots["export"] = os.path.realpath(et) if et else None
                     d["fit"] = export_fit(d, sos_tasks, ctx)
+                    shown_tasks["rows"] = d.get("rows")
                     print("loaded task export %s: %d tasks" % (p, len(d["rows"])), file=sys.stderr)
                     return self._send(d)
                 except Exception as e:
@@ -13907,7 +20054,10 @@ def load(src, pair=None, diff=None, progress=None, original=None):
     stage("timeline")
     say("checking for potential issues")
     ctx["issues"] = potential_issues(t, ctx)
+    unfold_for_issues(ctx["issues"], secs)
     add_sums(secs)
+    if ctx.get("containerized"):
+        titles_620(secs, proxy_port(t))
     try:
         annotate_packages(t, ctx, secs)
     except Exception:          # the package facts must never stop the report
@@ -14014,6 +20164,46 @@ def write_tasks_only(export, a):
                 shutil.rmtree(d, ignore_errors=True)
 
 
+def facts(t, ctx, secs):
+    """The numbers sosview prints, as data, for the sweep's recount and old-vs-new comparison (--facts FILE).
+    Only structure sosview already built: issues, the timeline per day, every block's title, size and note, and
+    which files were read only in part. Works on any build's objects: every field is read defensively."""
+    def day_bins(ln, start):
+        out = {}
+        bins = ln.get("bins") or {}
+        for i, v in (bins.items() if isinstance(bins, dict) else enumerate(bins)):      # {hour index: count}
+            if v:
+                d = (start + datetime.timedelta(hours=i)).strftime("%Y-%m-%d")
+                out[d] = out.get(d, 0) + v
+        return out
+    tl = ctx.get("timeline") or {}
+    try:
+        start = datetime.datetime.strptime(tl.get("start") or "", "%Y-%m-%d %H:%M")
+    except ValueError:
+        start = None
+    lanes = [{"label": ln.get("label"), "total": ln.get("total"), "note": ln.get("note") or "", "src": ln.get("files") or ln.get("src"),
+              "days": day_bins(ln, start) if start else {}} for ln in tl.get("lanes") or []]
+    blocks = []
+    for sec in secs or []:
+        num, stitle = sec.get("num") or sec.get("id") or "", sec.get("title") or ""
+        for b in sec.get("blocks") or []:
+            blocks.append({"sec": str(num), "section": stitle, "title": b.get("title"), "n": len(b.get("lines") or []),
+                           "state": b.get("state"), "note": (b.get("note") or "")[:600], "src": (b.get("src") or [])[:8],
+                           "head": [str(x)[:300] for x in (b.get("lines") or [])[:40]], "sum": str(b.get("sum") or "")})
+    rm = getattr(t, "read_max", {}) or {}
+    try:
+        ref = ref_time(ctx).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        ref = ""
+    return {"version": VERSION, "role": ctx.get("role"), "ref": ref, "utc_offset": ctx.get("utc_offset"),
+            "log_window": ctx.get("log_window") or "",
+            "issues": [{"id": i.get("id"), "state": i.get("state"), "title": i.get("title"), "value": str(i.get("value") or "")[:600], "limit": str(i.get("limit") or "")[:300],
+                        "src": i.get("src") or []} for i in ctx.get("issues") or []],
+            "timeline": {"start": tl.get("start"), "hours": tl.get("hours"), "error": tl.get("error"), "lanes": lanes},
+            "blocks": blocks,
+            "partial": dict((r, list(v)) for r, v in rm.items() if v and v[0] < v[1])}
+
+
 def main(argv=None):
     utf8_output()
     ap = argparse.ArgumentParser(prog=PROG, description="Lay a sosreport out section by section, every block with the command that produced it, after a short list of fixed-limit checks. No network, read-only.",
@@ -14025,6 +20215,7 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("inputs", nargs="*", help="sosreport (tarball or directory), optionally followed by a task export")
     ap.add_argument("--text", action="store_true", help="print the text report to stdout")
+    ap.add_argument("--facts", metavar="FILE", help=argparse.SUPPRESS)        # the printed numbers as JSON, for tools/sweep.py
     ap.add_argument("--full", action="store_true", help="text: do not cut long blocks")
     ap.add_argument("-o", "--output", help="directory for the .txt and .html (default: next to the input)")
     ap.add_argument("--no-open", action="store_true", help="do not open the page in a browser")
@@ -14033,9 +20224,12 @@ def main(argv=None):
     ap.add_argument("--no-original", action="store_true", help="do not run the original analysis script (the first view of the Report)")
     ap.add_argument("--pair", metavar="OTHER_REPORT", help="the other end of a Satellite/Capsule pair: compares certificate trust in both directions")
     ap.add_argument("--diff", metavar="OTHER_REPORT", help="another report of the same host: adds a section with what differs (packages, repos, answers, settings, certificates, tasks)")
+    ap.add_argument("--signatures", metavar="FILE", help="serve: your own file of learned messages for the Search tab (default: ~/.config/sosview/learned-signatures.json, when it exists)")
     ap.add_argument("--install", action="store_true", help="copy this script to ~/.local/bin/" + PROG)
     ap.add_argument("--version", action="version", version=PROG + " " + VERSION)
     a = ap.parse_args(argv)
+    if a.signatures:
+        LEARNED["path"] = a.signatures
     if a.install:
         return install_self()
     tidy_extracted_copies()
@@ -14071,6 +20265,9 @@ def main(argv=None):
         prog = Progress(on=False if mode == "text" and not sys.stdout.isatty() and not sys.stderr.isatty() else None)
         t, ctx, secs, tmp = load(src, pair=a.pair, diff=a.diff, progress=prog, original=None if mode == "text" else not a.no_original)
         prog.done()
+        if a.facts:
+            with open(a.facts, "w") as fh:
+                json.dump(facts(t, ctx, secs), fh, default=str)
         if startup_summary():
             print(startup_summary(), file=sys.stderr)
     except RuntimeError as e:
